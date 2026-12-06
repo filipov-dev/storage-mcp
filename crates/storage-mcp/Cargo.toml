@@ -1,0 +1,38 @@
+[package]
+name = "storage-mcp"
+description = "MCP server, CLI and TUI for cloud and object storage with tree access rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "storage-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+dirs = "7.0.0"
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.2" }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+storage-api = { version = "0.1.0", path = "../storage-api" }
+storage-mcp-core = { version = "0.1.0", path = "../storage-mcp-core" }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "signal", "io-util", "io-std", "time"] }
+toml = "1.2.0"
+toml_edit = "0.25.18"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
+
+[dev-dependencies]
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "server"] }
+
+[lints]
+workspace = true

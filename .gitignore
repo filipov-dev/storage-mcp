@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+*.p8
+*.p12
+*.pem
+*.key
+.plans/
+.DS_Store
