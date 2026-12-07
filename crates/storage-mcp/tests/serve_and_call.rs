@@ -69,6 +69,18 @@ fn serve_answers_initialize_and_tools_list_without_credentials() {
     assert!(stdout.contains("\"name\":\"get_metadata\""), "{stdout}");
     assert!(stdout.contains("\"name\":\"read_file\""), "{stdout}");
     assert!(stdout.contains("\"name\":\"create_share\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"compute_hash\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"search_entries\""), "{stdout}");
+    assert!(
+        stdout.contains("\"name\":\"download_to_local\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"name\":\"upload_from_local\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"name\":\"list_trash\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"list_versions\""), "{stdout}");
     for line in stdout.lines() {
         assert!(line.starts_with('{'), "non-JSON line in stdout: {line}");
     }

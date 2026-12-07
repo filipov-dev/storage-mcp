@@ -10,13 +10,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_api::{
-    AddressingMode, Entry, EntryKind, NodeRef, StorageError, StorageProvider, join_path,
-    split_parent, validate_entry_name,
+    AddressingMode, Entry, EntryKind, FileHashes, NodeRef, ReadContent, StorageError,
+    StorageProvider, TrashEntry, join_path, normalize_path, split_parent, validate_entry_name,
 };
 
 use crate::cursor::CursorPayload;
 use crate::error::ToolError;
 use crate::journal::{JournalEntry, JournalOutcome};
+use crate::jq::{JqFilter, jq_property};
+use crate::local_files::{LocalFilePolicy, display_path};
 use crate::policy::{AccessLevel, NodeGrant, Policy, PolicyMode};
 use crate::server::Inner;
 
@@ -33,16 +35,33 @@ pub const DELETE_ENTRY: &str = "delete_entry";
 pub const LIST_SHARES: &str = "list_shares";
 pub const CREATE_SHARE: &str = "create_share";
 pub const REVOKE_SHARE: &str = "revoke_share";
+pub const COMPUTE_HASH: &str = "compute_hash";
+pub const SEARCH_ENTRIES: &str = "search_entries";
+pub const DOWNLOAD_TO_LOCAL: &str = "download_to_local";
+pub const UPLOAD_FROM_LOCAL: &str = "upload_from_local";
+pub const LIST_TRASH: &str = "list_trash";
+pub const RESTORE_TRASH: &str = "restore_trash";
+pub const PURGE_TRASH: &str = "purge_trash";
+pub const LIST_VERSIONS: &str = "list_versions";
+pub const READ_VERSION: &str = "read_version";
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 500;
+const DEFAULT_SEARCH_MAX_RESULTS: usize = 50;
+const MAX_SEARCH_RESULTS: usize = 200;
+const DEFAULT_SEARCH_MAX_DEPTH: usize = 5;
+const MAX_SEARCH_DEPTH: usize = 10;
+const DEFAULT_TRASH_LIMIT: usize = 50;
+const MAX_TRASH_LIMIT: usize = 200;
+const DEFAULT_VERSIONS_LIMIT: usize = 20;
+const MAX_VERSIONS_LIMIT: usize = 100;
 const MAX_FILTER_PAGES: usize = 20;
 const MAX_ANCESTRY_DEPTH: usize = 64;
 
 const VISIBILITY_NOTE: &str = "Subject to the owner's live access policy; denied or hidden entries \
     return the same neutral error as missing entries.";
 
-/// Build the full catalog of 13 cloud-only MCP tools.
+/// Build the full catalog of 22 MCP storage tools.
 pub fn tools() -> Vec<Tool> {
     vec![
         build_tool(
@@ -57,7 +76,8 @@ pub fn tools() -> Vec<Tool> {
                 "path": { "type": "string", "description": "Normalized folder path (e.g. `/` or `/Work`). Mutually exclusive with `id`." },
                 "id": { "type": "string", "description": "Provider folder ID. Mutually exclusive with `path`." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": format!("Page size (default {DEFAULT_LIST_LIMIT}, max {MAX_LIST_LIMIT}).") },
-                "cursor": { "type": "string", "description": "Signed `next_cursor` from a previous `list_entries` call on the same folder." }
+                "cursor": { "type": "string", "description": "Signed `next_cursor` from a previous `list_entries` call on the same folder." },
+                "jq": jq_property()
             }),
             &[],
             ToolFlags::READ_ONLY,
@@ -71,7 +91,8 @@ pub fn tools() -> Vec<Tool> {
             ),
             json!({
                 "path": { "type": "string", "description": "Normalized path to file or folder. Mutually exclusive with `id`." },
-                "id": { "type": "string", "description": "Provider entry ID. Mutually exclusive with `path`." }
+                "id": { "type": "string", "description": "Provider entry ID. Mutually exclusive with `path`." },
+                "jq": jq_property()
             }),
             &[],
             ToolFlags::READ_ONLY,
@@ -86,7 +107,8 @@ pub fn tools() -> Vec<Tool> {
             ),
             json!({
                 "path": { "type": "string", "description": "Normalized entry path. Mutually exclusive with `id`." },
-                "id": { "type": "string", "description": "Provider entry ID. Mutually exclusive with `path`." }
+                "id": { "type": "string", "description": "Provider entry ID. Mutually exclusive with `path`." },
+                "jq": jq_property()
             }),
             &[],
             ToolFlags::READ_ONLY,
@@ -96,14 +118,14 @@ pub fn tools() -> Vec<Tool> {
             "Read file",
             format!(
                 "Read file content or export a virtual cloud document (e.g. Google Doc). \
-                 Supports `encoding` = `utf8` or `base64` (default auto: UTF-8 text or image \
-                 content block for `image/*`). Requires `read` access. {VISIBILITY_NOTE}"
+                 Supports `encoding` = `auto`, `utf8` or `base64` (default auto: UTF-8 text or \
+                 image content block for `image/*`). Requires `read` access. {VISIBILITY_NOTE}"
             ),
             json!({
                 "path": { "type": "string", "description": "Normalized file path. Mutually exclusive with `id`." },
                 "id": { "type": "string", "description": "Provider entry ID. Mutually exclusive with `path`." },
                 "export_mime": { "type": "string", "description": "Export MIME type for virtual documents (e.g. `text/markdown`, `text/plain`)." },
-                "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Force `utf8` or `base64` output encoding (default: auto)." }
+                "encoding": { "type": "string", "enum": ["auto", "utf8", "base64"], "description": "Output encoding (`auto` default, `utf8`, or `base64`)." }
             }),
             &[],
             ToolFlags::READ_ONLY,
@@ -216,7 +238,8 @@ pub fn tools() -> Vec<Tool> {
             ),
             json!({
                 "path": { "type": "string", "description": "Target path. Mutually exclusive with `id`." },
-                "id": { "type": "string", "description": "Target ID. Mutually exclusive with `path`." }
+                "id": { "type": "string", "description": "Target ID. Mutually exclusive with `path`." },
+                "jq": jq_property()
             }),
             &[],
             ToolFlags::READ_ONLY,
@@ -250,6 +273,158 @@ pub fn tools() -> Vec<Tool> {
             }),
             &[],
             ToolFlags::DESTRUCTIVE,
+        ),
+        build_tool(
+            COMPUTE_HASH,
+            "Compute hash",
+            format!(
+                "Return the SHA-256 digest of a cloud file without returning file bytes. Uses \
+                 native provider SHA-256 when present unless `force_stream: true`, otherwise \
+                 streams and hashes the file server-side up to `max_hash_bytes`. Requires `read` \
+                 access (or `meta` if enabled by server config). {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "path": { "type": "string", "description": "Normalized file path. Mutually exclusive with `id`." },
+                "id": { "type": "string", "description": "Provider file ID. Mutually exclusive with `path`." },
+                "force_stream": { "type": "boolean", "description": "Force streaming hash computation even if native SHA-256 is available (default `false`)." }
+            }),
+            &[],
+            ToolFlags::READ_ONLY,
+        ),
+        build_tool(
+            SEARCH_ENTRIES,
+            "Search entries",
+            format!(
+                "Search cloud entries by name substring starting from a root folder (default `/`). \
+                 Every hit is filtered through the live access policy and deny-mask patterns; \
+                 entries at `list` level omit extended metadata. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "query": { "type": "string", "description": "Case-insensitive name substring to search for." },
+                "path": { "type": "string", "description": "Optional search root folder path (default `/`). Mutually exclusive with `id`." },
+                "id": { "type": "string", "description": "Optional search root folder ID. Mutually exclusive with `path`." },
+                "max_results": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_RESULTS, "description": format!("Maximum visible entries returned (default {DEFAULT_SEARCH_MAX_RESULTS}, max {MAX_SEARCH_RESULTS}).") },
+                "max_depth": { "type": "integer", "minimum": 0, "maximum": MAX_SEARCH_DEPTH, "description": format!("Maximum folder traversal depth (default {DEFAULT_SEARCH_MAX_DEPTH}, max {MAX_SEARCH_DEPTH}).") },
+                "jq": jq_property()
+            }),
+            &["query"],
+            ToolFlags::READ_ONLY,
+        ),
+        build_tool(
+            DOWNLOAD_TO_LOCAL,
+            "Download to local",
+            format!(
+                "Download a cloud file (or export a virtual document) directly into an approved \
+                 local directory (`allow_path`). Disabled until local directories are approved in \
+                 `storage-mcp ui`. Requires `read` access on the cloud entry. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "path": { "type": "string", "description": "Normalized cloud file path. Mutually exclusive with `id`." },
+                "id": { "type": "string", "description": "Provider cloud file ID. Mutually exclusive with `path`." },
+                "local_path": { "type": "string", "description": "Absolute local file path or approved directory path." },
+                "overwrite": { "type": "boolean", "description": "Allow overwriting an existing local regular file (default `false`; symlinks are never overwritten)." },
+                "export_mime": { "type": "string", "description": "Optional export MIME type for virtual cloud documents." }
+            }),
+            &["local_path"],
+            ToolFlags::CREATE,
+        ),
+        build_tool(
+            UPLOAD_FROM_LOCAL,
+            "Upload from local",
+            format!(
+                "Upload a regular file from an approved local directory (`allow_path`) into a \
+                 cloud folder. Disabled until local directories are approved in `storage-mcp ui`. \
+                 Requires `write` access on the cloud parent and target. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "local_path": { "type": "string", "description": "Absolute path to an existing regular file inside an approved local directory." },
+                "parent_path": { "type": "string", "description": "Cloud parent folder path. Mutually exclusive with `parent_id`." },
+                "parent_id": { "type": "string", "description": "Cloud parent folder ID. Mutually exclusive with `parent_path`." },
+                "name": { "type": "string", "description": "Optional cloud file name (defaults to the local file's basename)." },
+                "content_type": { "type": "string", "description": "Optional MIME content type." },
+                "overwrite": { "type": "boolean", "description": "Allow overwriting an existing cloud file (default `false`)." }
+            }),
+            &["local_path"],
+            ToolFlags::DESTRUCTIVE,
+        ),
+        build_tool(
+            LIST_TRASH,
+            "List trash",
+            format!(
+                "List entries currently in the cloud provider's trash / recycle bin. Filtered \
+                 strictly through the live access policy and deny-mask patterns (fail-closed when \
+                 original path is unknown and `all_disk` is off). {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "cursor": { "type": "string", "description": "Signed `next_cursor` from a previous `list_trash` call." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_TRASH_LIMIT, "description": format!("Page size (default {DEFAULT_TRASH_LIMIT}, max {MAX_TRASH_LIMIT}).") },
+                "jq": jq_property()
+            }),
+            &[],
+            ToolFlags::READ_ONLY,
+        ),
+        build_tool(
+            RESTORE_TRASH,
+            "Restore trash",
+            format!(
+                "Restore an entry from the cloud provider's trash. Requires `write` access on the \
+                 entry's original path (or `all_disk >= write`) and fails closed when access \
+                 cannot be verified. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "trash_id": { "type": "string", "description": "Trash entry identifier returned by `list_trash`." },
+                "expected_path": { "type": "string", "description": "Optional expected original path to verify before restoring." }
+            }),
+            &["trash_id"],
+            ToolFlags::CREATE,
+        ),
+        build_tool(
+            PURGE_TRASH,
+            "Purge trash",
+            format!(
+                "Permanently delete an entry from the cloud provider's trash. Requires `delete` \
+                 access on the entry's original path AND `confirm: true`. Refuses immediately \
+                 without `confirm: true`. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "trash_id": { "type": "string", "description": "Trash entry identifier returned by `list_trash`." },
+                "confirm": { "type": "boolean", "description": "Must be explicitly set to `true` to confirm permanent deletion." }
+            }),
+            &["trash_id", "confirm"],
+            ToolFlags::DESTRUCTIVE,
+        ),
+        build_tool(
+            LIST_VERSIONS,
+            "List versions",
+            format!(
+                "List historical versions/revisions of a cloud file (when supported by the \
+                 provider). Requires `meta` access on the target. {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "path": { "type": "string", "description": "Normalized file path. Mutually exclusive with `id`." },
+                "id": { "type": "string", "description": "Provider file ID. Mutually exclusive with `path`." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_VERSIONS_LIMIT, "description": format!("Maximum versions returned (default {DEFAULT_VERSIONS_LIMIT}, max {MAX_VERSIONS_LIMIT}).") },
+                "jq": jq_property()
+            }),
+            &[],
+            ToolFlags::READ_ONLY,
+        ),
+        build_tool(
+            READ_VERSION,
+            "Read version",
+            format!(
+                "Read content of a specific historical version/revision of a cloud file. Supports \
+                 `encoding` = `auto`, `utf8` or `base64`. Requires `read` access on the target. \
+                 {VISIBILITY_NOTE}"
+            ),
+            json!({
+                "path": { "type": "string", "description": "Normalized file path. Mutually exclusive with `id`." },
+                "id": { "type": "string", "description": "Provider file ID. Mutually exclusive with `path`." },
+                "version_id": { "type": "string", "description": "Version identifier returned by `list_versions`." },
+                "encoding": { "type": "string", "enum": ["auto", "utf8", "base64"], "description": "Output encoding (`auto` default, `utf8`, or `base64`)." }
+            }),
+            &["version_id"],
+            ToolFlags::READ_ONLY,
         ),
     ]
 }
@@ -310,6 +485,18 @@ fn build_tool(
 fn parse_args<T: DeserializeOwned>(args: JsonObject) -> Result<T, ToolError> {
     serde_json::from_value(Value::Object(args))
         .map_err(|err| ToolError::new(format!("invalid arguments: {err}")))
+}
+
+fn parse_optional_jq(raw: Option<String>) -> Result<Option<JqFilter>, ToolError> {
+    raw.map(|code| JqFilter::parse(&code)).transpose()
+}
+
+fn validate_opaque_id(raw: &str, field: &str) -> Result<String, ToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(ToolError::new(format!("invalid `{field}`")));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_target(
@@ -452,7 +639,7 @@ async fn effective_grant_for_entry(
     };
     let id_refs: Vec<&str> = id_chain.iter().map(String::as_str).collect();
     let path = entry.path.as_deref().or(fallback_path);
-    let grant = policy.effective_for_ancestry(path, &id_refs);
+    let grant = policy.effective_for_entry_ancestry(&entry.name, path, &id_refs);
     (grant, id_chain)
 }
 
@@ -484,7 +671,7 @@ fn format_visible_ambiguity(path: &str, visible: &[(Entry, NodeGrant)]) -> ToolE
     ))
 }
 
-/// Fast policy pre-check before contacting the provider (for AllDisk or pure-path Tree policies).
+/// Fast policy pre-check before contacting the provider (for deny patterns, AllDisk, or pure-path Tree policies).
 fn precheck_policy_without_provider(
     inner: &Inner,
     policy: &Policy,
@@ -493,9 +680,29 @@ fn precheck_policy_without_provider(
     required_level: AccessLevel,
     requires_share: bool,
 ) -> Result<(), ToolError> {
+    // Deny patterns strictly override all grants regardless of mode or ID rules.
+    if let NodeRef::Path(path) = target {
+        let name = if path == "/" {
+            ""
+        } else {
+            path.rsplit('/').next().unwrap_or("")
+        };
+        if policy.is_denied_by_pattern(name, Some(path)) {
+            record_best_effort(
+                inner,
+                journal_entry(inner, operation, path, JournalOutcome::Denied)
+                    .with_detail("denied by deny_pattern mask"),
+            );
+            return Err(ToolError::not_found_or_denied());
+        }
+    }
+
     match policy.mode {
         PolicyMode::AllDisk { level, share } => {
-            let grant = NodeGrant::new(level, share);
+            let grant = match target {
+                NodeRef::Path(path) => policy.effective_for_path(path),
+                NodeRef::Id(_) => NodeGrant::new(level, share),
+            };
             if !satisfies(grant, required_level, requires_share) {
                 record_best_effort(
                     inner,
@@ -690,6 +897,9 @@ fn select_effective_ref(
 }
 
 fn should_scrub_folder_size(policy: &Policy, path: Option<&str>) -> bool {
+    if !policy.deny_patterns.is_empty() {
+        return true;
+    }
     match policy.mode {
         PolicyMode::AllDisk { .. } => false,
         PolicyMode::Tree => {
@@ -699,7 +909,7 @@ fn should_scrub_folder_size(policy: &Policy, path: Option<&str>) -> bool {
 }
 
 /// Ensure creating/writing/moving/copying to a child path under `parent` does not violate a
-/// narrower rule on the destination path itself.
+/// narrower rule or deny-mask pattern on the destination path itself.
 async fn verify_child_write_target(
     inner: &Inner,
     provider: &dyn StorageProvider,
@@ -709,12 +919,21 @@ async fn verify_child_write_target(
     operation: &str,
     check_existing_id: bool,
 ) -> Result<Option<String>, ToolError> {
+    if policy.is_denied_by_pattern(child_name, None) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, operation, child_name, JournalOutcome::Denied)
+                .with_detail("target name denied by deny_pattern mask"),
+        );
+        return Err(ToolError::not_found_or_denied());
+    }
     let Some(parent_path) = parent.entry.path.as_deref() else {
         return Ok(None);
     };
     let child_path = join_path(parent_path, child_name).map_err(ToolError::from_storage)?;
     let parent_id_refs: Vec<&str> = parent.id_chain.iter().map(String::as_str).collect();
-    let path_grant = policy.effective_for_ancestry(Some(&child_path), &parent_id_refs);
+    let path_grant =
+        policy.effective_for_entry_ancestry(child_name, Some(&child_path), &parent_id_refs);
     if !path_grant.allows_level(AccessLevel::Write) {
         record_best_effort(
             inner,
@@ -760,6 +979,7 @@ struct ListEntriesArgs {
     id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
+    jq: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -779,6 +999,7 @@ pub(crate) async fn list_entries(
     args: JsonObject,
 ) -> Result<Vec<ContentBlock>, ToolError> {
     let args: ListEntriesArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
     let target = parse_target(args.path, args.id, "path", "id", true)?;
     let limit = args
         .limit
@@ -828,7 +1049,9 @@ pub(crate) async fn list_entries(
         if let Some(c) = next_cursor {
             response["next_cursor"] = json!(c);
         }
-        let blocks = inner.finish_json(&response)?;
+        let blocks = inner
+            .finish_json_with_jq(response, jq_filter.as_ref())
+            .await?;
         record_fail_closed(
             inner,
             journal_entry(inner, "list", path, JournalOutcome::Allowed)
@@ -917,7 +1140,8 @@ pub(crate) async fn list_entries(
                 child_chain.push(cid.clone());
             }
             let id_refs: Vec<&str> = child_chain.iter().map(String::as_str).collect();
-            let grant = policy.effective_for_ancestry(child_path.as_deref(), &id_refs);
+            let grant =
+                policy.effective_for_entry_ancestry(&child.name, child_path.as_deref(), &id_refs);
 
             if grant.level > AccessLevel::None {
                 let size = if child.kind == EntryKind::Folder
@@ -968,7 +1192,9 @@ pub(crate) async fn list_entries(
     if let Some(c) = signed_cursor {
         response["next_cursor"] = json!(c);
     }
-    let blocks = inner.finish_json(&response)?;
+    let blocks = inner
+        .finish_json_with_jq(response, jq_filter.as_ref())
+        .await?;
     record_fail_closed(
         inner,
         journal_entry(
@@ -988,16 +1214,18 @@ pub(crate) async fn list_entries(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TargetArgs {
+struct GetSizeArgs {
     path: Option<String>,
     id: Option<String>,
+    jq: Option<String>,
 }
 
 pub(crate) async fn get_size(
     inner: &Inner,
     args: JsonObject,
 ) -> Result<Vec<ContentBlock>, ToolError> {
-    let args: TargetArgs = parse_args(args)?;
+    let args: GetSizeArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
     let target = parse_target(args.path, args.id, "path", "id", false)?;
     let policy = inner.policy.load_policy();
     precheck_policy_without_provider(inner, &policy, &target, "size", AccessLevel::List, false)?;
@@ -1027,7 +1255,9 @@ pub(crate) async fn get_size(
             "folders": 0usize,
             "truncated": false,
         });
-        let blocks = inner.finish_json(&response)?;
+        let blocks = inner
+            .finish_json_with_jq(response, jq_filter.as_ref())
+            .await?;
         record_fail_closed(
             inner,
             journal_entry(inner, "size", &target_str, JournalOutcome::Allowed)
@@ -1080,7 +1310,11 @@ pub(crate) async fn get_size(
                     child_chain.push(cid.clone());
                 }
                 let id_refs: Vec<&str> = child_chain.iter().map(String::as_str).collect();
-                let child_grant = policy.effective_for_ancestry(child_path.as_deref(), &id_refs);
+                let child_grant = policy.effective_for_entry_ancestry(
+                    &child.name,
+                    child_path.as_deref(),
+                    &id_refs,
+                );
 
                 // Skip hidden (`None`) subtrees completely.
                 if child_grant.level == AccessLevel::None {
@@ -1123,7 +1357,9 @@ pub(crate) async fn get_size(
         "folders": folders,
         "truncated": truncated,
     });
-    let blocks = inner.finish_json(&response)?;
+    let blocks = inner
+        .finish_json_with_jq(response, jq_filter.as_ref())
+        .await?;
     record_fail_closed(
         inner,
         journal_entry(inner, "size", &target_str, JournalOutcome::Allowed)
@@ -1156,11 +1392,20 @@ fn child_ref_for_provider(
 // 3. get_metadata
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetMetadataArgs {
+    path: Option<String>,
+    id: Option<String>,
+    jq: Option<String>,
+}
+
 pub(crate) async fn get_metadata(
     inner: &Inner,
     args: JsonObject,
 ) -> Result<Vec<ContentBlock>, ToolError> {
-    let args: TargetArgs = parse_args(args)?;
+    let args: GetMetadataArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
     let target = parse_target(args.path, args.id, "path", "id", false)?;
     let policy = inner.policy.load_policy();
     precheck_policy_without_provider(inner, &policy, &target, "meta", AccessLevel::Meta, false)?;
@@ -1196,7 +1441,9 @@ pub(crate) async fn get_metadata(
         "export_formats": resolved.entry.export_formats,
         "capabilities": provider.capabilities(),
     });
-    let blocks = inner.finish_json(&response)?;
+    let blocks = inner
+        .finish_json_with_jq(response, jq_filter.as_ref())
+        .await?;
     let mut j = journal_entry(
         inner,
         "meta",
@@ -1302,101 +1549,121 @@ pub(crate) async fn read_file(
         return Err(err);
     }
 
-    let effective_mime = read
-        .mime_type
-        .clone()
-        .or_else(|| resolved.entry.mime_type.clone());
+    let exported_as = read.exported_as.clone();
+    let blocks = format_read_content(inner, &resolved.entry, read, args.encoding.as_deref(), None)?;
 
-    let blocks = match args.encoding.as_deref() {
+    // Fail-closed: file content is returned ONLY if journal recording succeeds.
+    let mut entry =
+        journal_entry(inner, "read", &target_str, JournalOutcome::Allowed).with_bytes(byte_len);
+    if let Some(exp) = &exported_as {
+        entry = entry.with_detail(format!("exported_as={exp}"));
+    }
+    record_fail_closed(inner, entry)?;
+    Ok(blocks)
+}
+
+fn format_read_content(
+    inner: &Inner,
+    entry: &Entry,
+    read: ReadContent,
+    encoding: Option<&str>,
+    version_id: Option<&str>,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let byte_len = read.bytes.len() as u64;
+    let effective_mime = read.mime_type.clone().or_else(|| entry.mime_type.clone());
+
+    match encoding {
         Some("utf8") => {
             let text = String::from_utf8(read.bytes).map_err(|_| {
                 ToolError::new("file content is not valid UTF-8; retry with encoding=\"base64\"")
             })?;
-            let payload = json!({
-                "name": resolved.entry.name,
-                "id": resolved.entry.id,
-                "path": resolved.entry.path,
+            let mut payload = json!({
+                "name": entry.name,
+                "id": entry.id,
+                "path": entry.path,
                 "mime_type": effective_mime,
                 "exported_as": read.exported_as,
                 "encoding": "utf8",
                 "bytes": byte_len,
                 "content": text,
             });
-            inner.finish_json(&payload)?
+            if let Some(vid) = version_id {
+                payload["version_id"] = json!(vid);
+            }
+            inner.finish_json(&payload)
         }
         Some("base64") => {
             let encoded = BASE64_STANDARD.encode(&read.bytes);
-            let payload = json!({
-                "name": resolved.entry.name,
-                "id": resolved.entry.id,
-                "path": resolved.entry.path,
+            let mut payload = json!({
+                "name": entry.name,
+                "id": entry.id,
+                "path": entry.path,
                 "mime_type": effective_mime,
                 "exported_as": read.exported_as,
                 "encoding": "base64",
                 "bytes": byte_len,
                 "content": encoded,
             });
-            inner.finish_json(&payload)?
+            if let Some(vid) = version_id {
+                payload["version_id"] = json!(vid);
+            }
+            inner.finish_json(&payload)
         }
-        None => {
+        None | Some("auto") => {
             if let Some(mime) = effective_mime.as_deref()
                 && mime.to_ascii_lowercase().starts_with("image/")
             {
                 let encoded = BASE64_STANDARD.encode(&read.bytes);
-                let meta_text = serde_json::to_string(&json!({
-                    "name": resolved.entry.name,
-                    "id": resolved.entry.id,
-                    "path": resolved.entry.path,
+                let mut meta = json!({
+                    "name": entry.name,
+                    "id": entry.id,
+                    "path": entry.path,
                     "mime_type": mime,
                     "encoding": "image",
                     "bytes": byte_len,
-                }))
-                .map_err(|e| ToolError::new(format!("serialize metadata: {e}")))?;
+                });
+                if let Some(vid) = version_id {
+                    meta["version_id"] = json!(vid);
+                }
+                let meta_text = serde_json::to_string(&meta)
+                    .map_err(|e| ToolError::new(format!("serialize metadata: {e}")))?;
                 let max_resp = inner.max_response_bytes();
                 if meta_text.len() + encoded.len() > max_resp {
                     return Err(ToolError::new(format!(
                         "image response exceeds maximum allowed size of {max_resp} bytes"
                     )));
                 }
-                vec![
+                Ok(vec![
                     ContentBlock::text(meta_text),
                     ContentBlock::image(encoded, mime.to_owned()),
-                ]
+                ])
             } else if !read.bytes.contains(&0)
                 && let Ok(text) = String::from_utf8(read.bytes)
             {
-                let payload = json!({
-                    "name": resolved.entry.name,
-                    "id": resolved.entry.id,
-                    "path": resolved.entry.path,
+                let mut payload = json!({
+                    "name": entry.name,
+                    "id": entry.id,
+                    "path": entry.path,
                     "mime_type": effective_mime,
                     "exported_as": read.exported_as,
                     "encoding": "utf8",
                     "bytes": byte_len,
                     "content": text,
                 });
-                inner.finish_json(&payload)?
+                if let Some(vid) = version_id {
+                    payload["version_id"] = json!(vid);
+                }
+                inner.finish_json(&payload)
             } else {
-                return Err(ToolError::new(
+                Err(ToolError::new(
                     "file appears to contain binary data; retry with encoding=\"base64\" or select a smaller text file",
-                ));
+                ))
             }
         }
-        Some(other) => {
-            return Err(ToolError::new(format!(
-                "invalid encoding `{other}`: expected `utf8` or `base64`"
-            )));
-        }
-    };
-
-    // Fail-closed: file content is returned ONLY if journal recording succeeds.
-    let mut entry =
-        journal_entry(inner, "read", &target_str, JournalOutcome::Allowed).with_bytes(byte_len);
-    if let Some(exp) = &read.exported_as {
-        entry = entry.with_detail(format!("exported_as={exp}"));
+        Some(other) => Err(ToolError::new(format!(
+            "invalid encoding `{other}`: expected `auto`, `utf8` or `base64`"
+        ))),
     }
-    record_fail_closed(inner, entry)?;
-    Ok(blocks)
 }
 
 // ---------------------------------------------------------------------------
@@ -1820,6 +2087,16 @@ pub(crate) async fn rename_entry(
         return Err(ToolError::not_found_or_denied());
     }
 
+    if policy.is_denied_by_pattern(&new_name, None) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "rename", &src_label, JournalOutcome::Denied)
+                .with_destination(&new_name)
+                .with_detail("destination name denied by deny_pattern mask"),
+        );
+        return Err(ToolError::not_found_or_denied());
+    }
+
     let dest_label = if let Some(ref p) = resolved.entry.path
         && let Some((parent_path, _)) = split_parent(p).map_err(ToolError::from_storage)?
     {
@@ -1830,7 +2107,8 @@ pub(crate) async fn rename_entry(
             .take(resolved.id_chain.len().saturating_sub(1))
             .map(String::as_str)
             .collect();
-        let dest_grant = policy.effective_for_ancestry(Some(&sibling_path), &parent_chain);
+        let dest_grant =
+            policy.effective_for_entry_ancestry(&new_name, Some(&sibling_path), &parent_chain);
         if !dest_grant.allows_level(AccessLevel::Write) {
             record_best_effort(
                 inner,
@@ -1974,11 +2252,20 @@ pub(crate) async fn delete_entry(
 // 11. list_shares
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListSharesArgs {
+    path: Option<String>,
+    id: Option<String>,
+    jq: Option<String>,
+}
+
 pub(crate) async fn list_shares(
     inner: &Inner,
     args: JsonObject,
 ) -> Result<Vec<ContentBlock>, ToolError> {
-    let args: TargetArgs = parse_args(args)?;
+    let args: ListSharesArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
     let target = parse_target(args.path, args.id, "path", "id", false)?;
     let policy = inner.policy.load_policy();
     precheck_policy_without_provider(
@@ -2016,10 +2303,15 @@ pub(crate) async fn list_shares(
             tool_err
         })?;
 
-    let blocks = inner.finish_json(&json!({
-        "target": target_str,
-        "shares": shares,
-    }))?;
+    let blocks = inner
+        .finish_json_with_jq(
+            json!({
+                "target": target_str,
+                "shares": shares,
+            }),
+            jq_filter.as_ref(),
+        )
+        .await?;
     record_fail_closed(
         inner,
         journal_entry(inner, "share_list", &target_str, JournalOutcome::Allowed)
@@ -2164,4 +2456,1132 @@ pub(crate) async fn revoke_share(
         "target": target_str,
         "share_id": share_id,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// 14. compute_hash
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputeHashArgs {
+    path: Option<String>,
+    id: Option<String>,
+    #[serde(default)]
+    force_stream: bool,
+}
+
+pub(crate) async fn compute_hash(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: ComputeHashArgs = parse_args(args)?;
+    let target = parse_target(args.path, args.id, "path", "id", false)?;
+    let required_level = if inner.config.allow_hash_on_meta {
+        AccessLevel::Meta
+    } else {
+        AccessLevel::Read
+    };
+    let policy = inner.policy.load_policy();
+    precheck_policy_without_provider(
+        inner,
+        &policy,
+        &target,
+        "compute_hash",
+        required_level,
+        false,
+    )?;
+
+    let provider = get_provider(inner, "compute_hash", &target_label(&target)).await?;
+    let resolved = resolve_and_authorize(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &target,
+        "compute_hash",
+        required_level,
+        false,
+    )
+    .await?;
+
+    let target_str = entry_label(&resolved.entry, &target);
+    if resolved.entry.kind != EntryKind::File {
+        let err = ToolError::new("cannot compute hash of a folder or virtual document");
+        record_best_effort(
+            inner,
+            journal_entry(inner, "compute_hash", &target_str, JournalOutcome::Error)
+                .with_detail(err.message()),
+        );
+        return Err(err);
+    }
+
+    if !args.force_stream
+        && let Some(sha256) = resolved.entry.hashes.sha256.clone()
+    {
+        let response = json!({
+            "path": resolved.entry.path,
+            "id": resolved.entry.id,
+            "sha256": sha256,
+            "source": "native",
+            "bytes": resolved.entry.size,
+        });
+        let blocks = inner.finish_json(&response)?;
+        let mut entry = journal_entry(inner, "compute_hash", &target_str, JournalOutcome::Allowed)
+            .with_detail("source=native");
+        if let Some(size) = resolved.entry.size {
+            entry = entry.with_bytes(size);
+        }
+        record_fail_closed(inner, entry)?;
+        return Ok(blocks);
+    }
+
+    let max_hash = inner.max_hash_bytes();
+    if let Some(size) = resolved.entry.size
+        && size > max_hash
+    {
+        let err = ToolError::new(format!(
+            "file size ({size} bytes) exceeds maximum hash limit of {max_hash} bytes"
+        ));
+        record_best_effort(
+            inner,
+            journal_entry(inner, "compute_hash", &target_str, JournalOutcome::Error)
+                .with_bytes(size)
+                .with_detail("exceeds max_hash_bytes"),
+        );
+        return Err(err);
+    }
+
+    let streamed = provider
+        .stream_sha256(&resolved.effective_ref, max_hash)
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "compute_hash", &target_str, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let response = json!({
+        "path": resolved.entry.path,
+        "id": resolved.entry.id,
+        "sha256": streamed.sha256,
+        "source": "streamed",
+        "bytes": streamed.bytes,
+    });
+    let blocks = inner.finish_json(&response)?;
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "compute_hash", &target_str, JournalOutcome::Allowed)
+            .with_bytes(streamed.bytes)
+            .with_detail("source=streamed"),
+    )?;
+    Ok(blocks)
+}
+
+// ---------------------------------------------------------------------------
+// 15. search_entries
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchEntriesArgs {
+    query: String,
+    path: Option<String>,
+    id: Option<String>,
+    max_results: Option<usize>,
+    max_depth: Option<usize>,
+    jq: Option<String>,
+}
+
+pub(crate) async fn search_entries(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: SearchEntriesArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
+    let query = args.query.trim().to_owned();
+    if query.is_empty() {
+        return Err(ToolError::new("search query is empty"));
+    }
+    let root = parse_target(args.path, args.id, "path", "id", true)?;
+    let max_results = args
+        .max_results
+        .unwrap_or(DEFAULT_SEARCH_MAX_RESULTS)
+        .clamp(1, MAX_SEARCH_RESULTS);
+    let max_depth = args
+        .max_depth
+        .unwrap_or(DEFAULT_SEARCH_MAX_DEPTH)
+        .min(MAX_SEARCH_DEPTH);
+
+    let policy = inner.policy.load_policy();
+    let target_str = target_label(&root);
+
+    // Fast fail-closed exit when no entry under `root` can possibly be visible.
+    let definitely_empty = match policy.mode {
+        PolicyMode::AllDisk {
+            level: AccessLevel::None,
+            ..
+        } => true,
+        PolicyMode::Tree
+            if policy
+                .rules
+                .iter()
+                .all(|r| r.grant.level == AccessLevel::None) =>
+        {
+            true
+        }
+        PolicyMode::Tree if !policy.has_id_rules() => match &root {
+            NodeRef::Path(p) => {
+                policy.effective_for_path(p).level == AccessLevel::None
+                    && !policy.is_transit_folder(p)
+            }
+            NodeRef::Id(_) => false,
+        },
+        _ => false,
+    };
+
+    if definitely_empty {
+        let blocks = inner
+            .finish_json_with_jq(
+                json!({ "query": query, "entries": Vec::<Entry>::new() }),
+                jq_filter.as_ref(),
+            )
+            .await?;
+        record_fail_closed(
+            inner,
+            journal_entry(inner, "search", &target_str, JournalOutcome::Allowed).with_items(0),
+        )?;
+        return Ok(blocks);
+    }
+
+    let provider = get_provider(inner, "search", &target_str).await?;
+
+    // Resolve non-root path on IdBased providers; hide NotFound silently as empty results.
+    let search_root = match &root {
+        NodeRef::Path(p)
+            if p != "/" && provider.capabilities().addressing == AddressingMode::IdBased =>
+        {
+            match provider.resolve_path(p).await {
+                Ok(entry) => select_effective_ref(provider.as_ref(), &root, &entry),
+                Err(StorageError::NotFound(_) | StorageError::Forbidden(_)) => {
+                    let blocks = inner
+                        .finish_json_with_jq(
+                            json!({ "query": query, "entries": Vec::<Entry>::new() }),
+                            jq_filter.as_ref(),
+                        )
+                        .await?;
+                    record_fail_closed(
+                        inner,
+                        journal_entry(inner, "search", &target_str, JournalOutcome::Allowed)
+                            .with_items(0),
+                    )?;
+                    return Ok(blocks);
+                }
+                Err(err) => {
+                    let tool_err = ToolError::from_storage(err);
+                    record_best_effort(
+                        inner,
+                        journal_entry(inner, "search", &target_str, JournalOutcome::Error)
+                            .with_detail(tool_err.message()),
+                    );
+                    return Err(tool_err);
+                }
+            }
+        }
+        _ => root.clone(),
+    };
+
+    // Over-fetch moderately so hidden hits don't starve visible results.
+    let fetch_limit = max_results.saturating_mul(2).clamp(max_results, 500);
+    let raw_hits = match provider
+        .search(&search_root, &query, fetch_limit, max_depth)
+        .await
+    {
+        Ok(hits) => hits,
+        Err(StorageError::NotFound(_) | StorageError::Forbidden(_)) => Vec::new(),
+        Err(err) => {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "search", &target_str, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            return Err(tool_err);
+        }
+    };
+
+    let mut visible = Vec::new();
+    for mut entry in raw_hits {
+        let (grant, _) = effective_grant_for_entry(provider.as_ref(), &policy, &entry, None).await;
+        if !grant.allows_level(AccessLevel::List) {
+            continue;
+        }
+        if grant.level == AccessLevel::List {
+            entry.size = None;
+            entry.created_at = None;
+            entry.modified_at = None;
+            entry.mime_type = None;
+            entry.hashes = FileHashes::default();
+            entry.export_formats.clear();
+        } else if entry.kind == EntryKind::Folder
+            && should_scrub_folder_size(&policy, entry.path.as_deref())
+        {
+            entry.size = None;
+        }
+        visible.push(entry);
+        if visible.len() >= max_results {
+            break;
+        }
+    }
+
+    let blocks = inner
+        .finish_json_with_jq(
+            json!({
+                "query": query,
+                "entries": visible,
+            }),
+            jq_filter.as_ref(),
+        )
+        .await?;
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "search", &target_str, JournalOutcome::Allowed)
+            .with_items(visible.len()),
+    )?;
+    Ok(blocks)
+}
+
+// ---------------------------------------------------------------------------
+// 16. download_to_local
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadToLocalArgs {
+    path: Option<String>,
+    id: Option<String>,
+    local_path: String,
+    #[serde(default)]
+    overwrite: bool,
+    export_mime: Option<String>,
+}
+
+pub(crate) async fn download_to_local(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: DownloadToLocalArgs = parse_args(args)?;
+    let target = parse_target(args.path, args.id, "path", "id", false)?;
+
+    // Refuse immediately when local filesystem exchange is disabled (never touch provider).
+    if inner.local_files.is_disabled() {
+        let err = inner
+            .local_files
+            .resolve_download_target(&args.local_path, None, args.overwrite)
+            .unwrap_err();
+        record_best_effort(
+            inner,
+            journal_entry(
+                inner,
+                "download_to_local",
+                target_label(&target),
+                JournalOutcome::Denied,
+            )
+            .with_detail(err.message()),
+        );
+        return Err(err);
+    }
+
+    let policy = inner.policy.load_policy();
+    precheck_policy_without_provider(
+        inner,
+        &policy,
+        &target,
+        "download_to_local",
+        AccessLevel::Read,
+        false,
+    )?;
+
+    let provider = get_provider(inner, "download_to_local", &target_label(&target)).await?;
+    let resolved = resolve_and_authorize(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &target,
+        "download_to_local",
+        AccessLevel::Read,
+        false,
+    )
+    .await?;
+
+    let target_str = entry_label(&resolved.entry, &target);
+    if resolved.entry.kind == EntryKind::Folder {
+        let err = ToolError::new("cannot download a folder; specify a file or virtual document");
+        record_best_effort(
+            inner,
+            journal_entry(
+                inner,
+                "download_to_local",
+                &target_str,
+                JournalOutcome::Error,
+            )
+            .with_detail(err.message()),
+        );
+        return Err(err);
+    }
+
+    // Validate local destination path BEFORE downloading content from cloud.
+    let dest = inner
+        .local_files
+        .resolve_download_target(&args.local_path, Some(&resolved.entry.name), args.overwrite)
+        .inspect_err(|err| {
+            record_best_effort(
+                inner,
+                journal_entry(
+                    inner,
+                    "download_to_local",
+                    &target_str,
+                    JournalOutcome::Denied,
+                )
+                .with_detail(err.message()),
+            );
+        })?;
+
+    let max_read = inner.max_read_bytes();
+    if let Some(size) = resolved.entry.size
+        && size > max_read
+    {
+        let err = ToolError::new(format!(
+            "file size ({size} bytes) exceeds maximum read limit of {max_read} bytes"
+        ));
+        record_best_effort(
+            inner,
+            journal_entry(
+                inner,
+                "download_to_local",
+                &target_str,
+                JournalOutcome::Error,
+            )
+            .with_bytes(size)
+            .with_detail("exceeds max_read_bytes"),
+        );
+        return Err(err);
+    }
+
+    let read = provider
+        .read_content(
+            &resolved.effective_ref,
+            max_read,
+            args.export_mime.as_deref(),
+        )
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(
+                    inner,
+                    "download_to_local",
+                    &target_str,
+                    JournalOutcome::Error,
+                )
+                .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let byte_len = read.bytes.len() as u64;
+    if byte_len > max_read {
+        let err = ToolError::new(format!(
+            "content size ({byte_len} bytes) exceeds maximum read limit of {max_read} bytes"
+        ));
+        record_best_effort(
+            inner,
+            journal_entry(
+                inner,
+                "download_to_local",
+                &target_str,
+                JournalOutcome::Error,
+            )
+            .with_bytes(byte_len)
+            .with_detail("exceeds max_read_bytes"),
+        );
+        return Err(err);
+    }
+
+    let saved_to = display_path(&dest);
+    let effective_mime = read
+        .mime_type
+        .clone()
+        .or_else(|| resolved.entry.mime_type.clone());
+
+    // Fail-closed before writing to the local filesystem.
+    record_fail_closed(
+        inner,
+        journal_entry(
+            inner,
+            "download_to_local",
+            &target_str,
+            JournalOutcome::Allowed,
+        )
+        .with_destination(&saved_to)
+        .with_bytes(byte_len),
+    )?;
+
+    LocalFilePolicy::write_file(&dest, &read.bytes, args.overwrite)
+        .await
+        .inspect_err(|err| {
+            record_best_effort(
+                inner,
+                journal_entry(
+                    inner,
+                    "download_to_local",
+                    &target_str,
+                    JournalOutcome::Error,
+                )
+                .with_destination(&saved_to)
+                .with_detail(err.message()),
+            );
+        })?;
+
+    inner.finish_json(&json!({
+        "saved_to": saved_to,
+        "bytes": byte_len,
+        "mime_type": effective_mime,
+        "exported_as": read.exported_as,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 17. upload_from_local
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadFromLocalArgs {
+    local_path: String,
+    parent_path: Option<String>,
+    parent_id: Option<String>,
+    name: Option<String>,
+    content_type: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+pub(crate) async fn upload_from_local(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: UploadFromLocalArgs = parse_args(args)?;
+    let parent = parse_target(
+        args.parent_path,
+        args.parent_id,
+        "parent_path",
+        "parent_id",
+        false,
+    )?;
+
+    let src = inner
+        .local_files
+        .resolve_upload_source(&args.local_path)
+        .inspect_err(|err| {
+            record_best_effort(
+                inner,
+                journal_entry(
+                    inner,
+                    "upload_from_local",
+                    &args.local_path,
+                    JournalOutcome::Denied,
+                )
+                .with_detail(err.message()),
+            );
+        })?;
+
+    let raw_name = match args.name {
+        Some(n) => n,
+        None => src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ToolError::new("cannot determine file name from `local_path`"))?
+            .to_owned(),
+    };
+    let name = validate_entry_name(&raw_name).map_err(ToolError::from_storage)?;
+
+    let policy = inner.policy.load_policy();
+    if policy.is_denied_by_pattern(&name, None) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "upload_from_local", &name, JournalOutcome::Denied)
+                .with_detail("target name denied by deny_pattern mask"),
+        );
+        return Err(ToolError::not_found_or_denied());
+    }
+    precheck_policy_without_provider(
+        inner,
+        &policy,
+        &parent,
+        "upload_from_local",
+        AccessLevel::Write,
+        false,
+    )?;
+
+    let bytes = LocalFilePolicy::read_file_limited(&src, inner.max_write_bytes()).await?;
+    let byte_len = bytes.len() as u64;
+
+    let provider = get_provider(inner, "upload_from_local", &target_label(&parent)).await?;
+    let resolved_parent = resolve_and_authorize(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &parent,
+        "upload_from_local",
+        AccessLevel::Write,
+        false,
+    )
+    .await?;
+
+    if resolved_parent.entry.kind != EntryKind::Folder {
+        return Err(ToolError::new("parent is not a folder"));
+    }
+
+    let child_path = verify_child_write_target(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &resolved_parent,
+        &name,
+        "upload_from_local",
+        args.overwrite,
+    )
+    .await?;
+    let src_shown = display_path(&src);
+    let journal_dest = child_path
+        .unwrap_or_else(|| format!("{}/{}", entry_label(&resolved_parent.entry, &parent), name));
+
+    record_fail_closed(
+        inner,
+        journal_entry(
+            inner,
+            "upload_from_local",
+            &src_shown,
+            JournalOutcome::Allowed,
+        )
+        .with_destination(&journal_dest)
+        .with_bytes(byte_len)
+        .with_detail(format!("overwrite={}", args.overwrite)),
+    )?;
+
+    let written = provider
+        .write_content(
+            &resolved_parent.effective_ref,
+            &name,
+            &bytes,
+            args.content_type.as_deref(),
+            args.overwrite,
+        )
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(
+                    inner,
+                    "upload_from_local",
+                    &src_shown,
+                    JournalOutcome::Error,
+                )
+                .with_destination(&journal_dest)
+                .with_bytes(byte_len)
+                .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    inner.finish_json(&json!(written))
+}
+
+// ---------------------------------------------------------------------------
+// 18-20. list_trash, restore_trash, purge_trash
+// ---------------------------------------------------------------------------
+
+fn trash_entry_grant(policy: &Policy, entry: &TrashEntry) -> NodeGrant {
+    if policy.is_denied_by_pattern(&entry.name, entry.original_path.as_deref()) {
+        return NodeGrant::NONE;
+    }
+    match policy.mode {
+        PolicyMode::AllDisk { level, share } => NodeGrant::new(level, share),
+        PolicyMode::Tree => match entry.original_path.as_deref() {
+            Some(orig) => policy.effective_for_path(orig),
+            None => NodeGrant::NONE,
+        },
+    }
+}
+
+async fn find_trash_entry(
+    provider: &dyn StorageProvider,
+    trash_id: &str,
+) -> Result<Option<TrashEntry>, StorageError> {
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_FILTER_PAGES {
+        let page = provider
+            .list_trash(cursor.as_deref(), MAX_TRASH_LIMIT)
+            .await?;
+        if let Some(found) = page.entries.into_iter().find(|e| e.id == trash_id) {
+            return Ok(Some(found));
+        }
+        match page.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListTrashArgs {
+    cursor: Option<String>,
+    limit: Option<usize>,
+    jq: Option<String>,
+}
+
+pub(crate) async fn list_trash(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: ListTrashArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_TRASH_LIMIT)
+        .clamp(1, MAX_TRASH_LIMIT);
+    let policy = inner.policy.load_policy();
+
+    let scope = "trash".to_owned();
+    let mut provider_cursor = match args.cursor.as_deref() {
+        Some(tok) => Some(inner.cursors.decode(tok, &scope)?.provider_cursor),
+        None => None,
+    };
+
+    let provider = get_provider(inner, "list_trash", "trash").await?;
+
+    let mut visible = Vec::new();
+    let mut pages_fetched = 0usize;
+    let mut next_provider_cursor = None;
+
+    while visible.len() < limit && pages_fetched < MAX_FILTER_PAGES {
+        pages_fetched += 1;
+        let remaining = limit - visible.len();
+        let page = provider
+            .list_trash(provider_cursor.as_deref(), remaining)
+            .await
+            .map_err(|err| {
+                let tool_err = ToolError::from_storage(err);
+                record_best_effort(
+                    inner,
+                    journal_entry(inner, "list_trash", "trash", JournalOutcome::Error)
+                        .with_detail(tool_err.message()),
+                );
+                tool_err
+            })?;
+
+        for entry in page.entries {
+            let grant = trash_entry_grant(&policy, &entry);
+            if grant.allows_level(AccessLevel::List) {
+                visible.push(entry);
+            }
+        }
+
+        next_provider_cursor = page.next_cursor;
+        if next_provider_cursor.is_none() {
+            break;
+        }
+        provider_cursor = next_provider_cursor.clone();
+    }
+
+    let signed_cursor = match next_provider_cursor {
+        Some(pc) => Some(inner.cursors.encode(&CursorPayload {
+            scope,
+            provider_cursor: pc,
+        })?),
+        None => None,
+    };
+
+    let mut response = json!({ "entries": visible });
+    if let Some(c) = signed_cursor {
+        response["next_cursor"] = json!(c);
+    }
+    let blocks = inner
+        .finish_json_with_jq(response, jq_filter.as_ref())
+        .await?;
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "list_trash", "trash", JournalOutcome::Allowed)
+            .with_items(visible.len()),
+    )?;
+    Ok(blocks)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreTrashArgs {
+    trash_id: String,
+    expected_path: Option<String>,
+}
+
+pub(crate) async fn restore_trash(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: RestoreTrashArgs = parse_args(args)?;
+    let trash_id = validate_opaque_id(&args.trash_id, "trash_id")?;
+    let expected_path = match args.expected_path {
+        Some(p) => Some(normalize_path(&p).map_err(ToolError::from_storage)?),
+        None => None,
+    };
+
+    let policy = inner.policy.load_policy();
+    let provider = get_provider(inner, "restore_trash", &trash_id).await?;
+
+    let entry = find_trash_entry(provider.as_ref(), &trash_id)
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "restore_trash", &trash_id, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let Some(entry) = entry else {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "restore_trash", &trash_id, JournalOutcome::Denied)
+                .with_detail("trash entry not found"),
+        );
+        return Err(ToolError::not_found_or_denied());
+    };
+
+    let target_str = entry
+        .original_path
+        .clone()
+        .unwrap_or_else(|| format!("trash:{trash_id}"));
+
+    if let Some(ref expected) = expected_path {
+        let actual_norm = entry
+            .original_path
+            .as_deref()
+            .and_then(|p| normalize_path(p).ok());
+        if actual_norm.as_deref() != Some(expected.as_str()) {
+            record_best_effort(
+                inner,
+                journal_entry(inner, "restore_trash", &target_str, JournalOutcome::Denied)
+                    .with_detail("expected_path mismatch"),
+            );
+            return Err(ToolError::not_found_or_denied());
+        }
+    }
+
+    let grant = trash_entry_grant(&policy, &entry);
+    if !grant.allows_level(AccessLevel::Write) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "restore_trash", &target_str, JournalOutcome::Denied)
+                .with_detail(format!("denied by policy (effective={})", grant.level)),
+        );
+        return Err(ToolError::not_found_or_denied());
+    }
+
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "restore_trash", &target_str, JournalOutcome::Allowed)
+            .with_detail(format!("trash_id={trash_id}")),
+    )?;
+
+    let restored = provider.restore_trash(&trash_id).await.map_err(|err| {
+        let tool_err = ToolError::from_storage(err);
+        record_best_effort(
+            inner,
+            journal_entry(inner, "restore_trash", &target_str, JournalOutcome::Error)
+                .with_detail(tool_err.message()),
+        );
+        tool_err
+    })?;
+
+    inner.finish_json(&json!(restored))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PurgeTrashArgs {
+    trash_id: String,
+    confirm: Option<bool>,
+}
+
+pub(crate) async fn purge_trash(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: PurgeTrashArgs = parse_args(args)?;
+    let trash_id = validate_opaque_id(&args.trash_id, "trash_id")?;
+
+    // Refuse without `confirm: true` BEFORE touching the provider.
+    if args.confirm != Some(true) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "purge_trash", &trash_id, JournalOutcome::Denied)
+                .with_detail("missing confirm: true"),
+        );
+        return Err(ToolError::new(
+            "permanently purging trash requires explicit confirmation: set `confirm: true`",
+        ));
+    }
+
+    let policy = inner.policy.load_policy();
+    let provider = get_provider(inner, "purge_trash", &trash_id).await?;
+
+    let entry = find_trash_entry(provider.as_ref(), &trash_id)
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "purge_trash", &trash_id, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let Some(entry) = entry else {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "purge_trash", &trash_id, JournalOutcome::Denied)
+                .with_detail("trash entry not found"),
+        );
+        return Err(ToolError::not_found_or_denied());
+    };
+
+    let target_str = entry
+        .original_path
+        .clone()
+        .unwrap_or_else(|| format!("trash:{trash_id}"));
+    let grant = trash_entry_grant(&policy, &entry);
+    if !grant.allows_level(AccessLevel::Delete) {
+        record_best_effort(
+            inner,
+            journal_entry(inner, "purge_trash", &target_str, JournalOutcome::Denied)
+                .with_detail(format!("denied by policy (effective={})", grant.level)),
+        );
+        return Err(ToolError::not_found_or_denied());
+    }
+
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "purge_trash", &target_str, JournalOutcome::Allowed)
+            .with_detail(format!("trash_id={trash_id}")),
+    )?;
+
+    provider.purge_trash(&trash_id).await.map_err(|err| {
+        let tool_err = ToolError::from_storage(err);
+        record_best_effort(
+            inner,
+            journal_entry(inner, "purge_trash", &target_str, JournalOutcome::Error)
+                .with_detail(tool_err.message()),
+        );
+        tool_err
+    })?;
+
+    inner.finish_json(&json!({
+        "purged": true,
+        "trash_id": trash_id,
+        "target": target_str,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 21-22. list_versions, read_version
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListVersionsArgs {
+    path: Option<String>,
+    id: Option<String>,
+    limit: Option<usize>,
+    jq: Option<String>,
+}
+
+pub(crate) async fn list_versions(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: ListVersionsArgs = parse_args(args)?;
+    let jq_filter = parse_optional_jq(args.jq)?;
+    let target = parse_target(args.path, args.id, "path", "id", false)?;
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_VERSIONS_LIMIT)
+        .clamp(1, MAX_VERSIONS_LIMIT);
+
+    let policy = inner.policy.load_policy();
+    precheck_policy_without_provider(
+        inner,
+        &policy,
+        &target,
+        "list_versions",
+        AccessLevel::Meta,
+        false,
+    )?;
+
+    let provider = get_provider(inner, "list_versions", &target_label(&target)).await?;
+    let resolved = resolve_and_authorize(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &target,
+        "list_versions",
+        AccessLevel::Meta,
+        false,
+    )
+    .await?;
+
+    let target_str = entry_label(&resolved.entry, &target);
+    if resolved.entry.kind == EntryKind::Folder {
+        let err = ToolError::new("folders do not have file version history");
+        record_best_effort(
+            inner,
+            journal_entry(inner, "list_versions", &target_str, JournalOutcome::Error)
+                .with_detail(err.message()),
+        );
+        return Err(err);
+    }
+
+    let versions = provider
+        .list_versions(&resolved.effective_ref, limit)
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "list_versions", &target_str, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let blocks = inner
+        .finish_json_with_jq(
+            json!({
+                "target": target_str,
+                "versions": versions,
+            }),
+            jq_filter.as_ref(),
+        )
+        .await?;
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "list_versions", &target_str, JournalOutcome::Allowed)
+            .with_items(versions.len()),
+    )?;
+    Ok(blocks)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadVersionArgs {
+    path: Option<String>,
+    id: Option<String>,
+    version_id: String,
+    encoding: Option<String>,
+}
+
+pub(crate) async fn read_version(
+    inner: &Inner,
+    args: JsonObject,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let args: ReadVersionArgs = parse_args(args)?;
+    let version_id = validate_opaque_id(&args.version_id, "version_id")?;
+    let target = parse_target(args.path, args.id, "path", "id", false)?;
+
+    let policy = inner.policy.load_policy();
+    precheck_policy_without_provider(
+        inner,
+        &policy,
+        &target,
+        "read_version",
+        AccessLevel::Read,
+        false,
+    )?;
+
+    let provider = get_provider(inner, "read_version", &target_label(&target)).await?;
+    let resolved = resolve_and_authorize(
+        inner,
+        provider.as_ref(),
+        &policy,
+        &target,
+        "read_version",
+        AccessLevel::Read,
+        false,
+    )
+    .await?;
+
+    let target_str = entry_label(&resolved.entry, &target);
+    if resolved.entry.kind == EntryKind::Folder {
+        let err = ToolError::new("cannot read version content of a folder");
+        record_best_effort(
+            inner,
+            journal_entry(inner, "read_version", &target_str, JournalOutcome::Error)
+                .with_detail(err.message()),
+        );
+        return Err(err);
+    }
+
+    let max_read = inner.max_read_bytes();
+    let read = provider
+        .read_version(&resolved.effective_ref, &version_id, max_read)
+        .await
+        .map_err(|err| {
+            let tool_err = ToolError::from_storage(err);
+            record_best_effort(
+                inner,
+                journal_entry(inner, "read_version", &target_str, JournalOutcome::Error)
+                    .with_detail(tool_err.message()),
+            );
+            tool_err
+        })?;
+
+    let byte_len = read.bytes.len() as u64;
+    if byte_len > max_read {
+        let err = ToolError::new(format!(
+            "content size ({byte_len} bytes) exceeds maximum read limit of {max_read} bytes"
+        ));
+        record_best_effort(
+            inner,
+            journal_entry(inner, "read_version", &target_str, JournalOutcome::Error)
+                .with_bytes(byte_len)
+                .with_detail("exceeds max_read_bytes"),
+        );
+        return Err(err);
+    }
+
+    let blocks = format_read_content(
+        inner,
+        &resolved.entry,
+        read,
+        args.encoding.as_deref(),
+        Some(&version_id),
+    )?;
+
+    record_fail_closed(
+        inner,
+        journal_entry(inner, "read_version", &target_str, JournalOutcome::Allowed)
+            .with_bytes(byte_len)
+            .with_detail(format!("version_id={version_id}")),
+    )?;
+    Ok(blocks)
 }

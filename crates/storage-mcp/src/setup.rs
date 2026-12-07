@@ -1,8 +1,10 @@
 //! Profile assembly for `serve` and `call`: provider factory, live policy reader and audit journal.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mcp_kit::approval::{self, ApprovalStore};
 use storage_api::providers::google_drive::GoogleDriveProvider;
 use storage_api::providers::mail_ru::MailRuProvider;
 use storage_api::providers::onedrive::OneDriveProvider;
@@ -13,12 +15,14 @@ use storage_api::{
     CredentialStore, ProviderKind, StorageAccountConfig, StorageError, StorageProvider,
     SystemCredentialStore,
 };
+use storage_mcp_core::jq::JqRunner;
+use storage_mcp_core::server::DEFAULT_MAX_HASH_BYTES;
 use storage_mcp_core::{
     FileJournal, Journal, Policy, PolicySource, ProviderSource, ServerConfig, StorageServer,
 };
 
 use crate::approved::{self, BIN, LoadedValue};
-use crate::profiles::ProfileRepo;
+use crate::profiles::{Profile, ProfileRepo};
 
 pub const DEFAULT_PROFILE: &str = "default";
 pub const PROFILE_ENV: &str = "STORAGE_MCP_PROFILE";
@@ -32,6 +36,8 @@ pub struct Sources {
     pub credentials: Arc<dyn CredentialStore>,
     pub policy: PolicyLoader,
     pub connection: ConnectionLoader,
+    pub approvals: Option<Arc<dyn ApprovalStore>>,
+    pub jq: JqRunner,
     pub override_provider: Option<Arc<dyn ProviderSource>>,
     pub override_journal: Option<Arc<dyn Journal>>,
 }
@@ -42,6 +48,8 @@ impl Sources {
             credentials: Arc::new(SystemCredentialStore),
             policy: Arc::new(approved::load_policy),
             connection: Arc::new(approved::load_connection),
+            approvals: approval::platform_store(BIN).map(Arc::from),
+            jq: crate::cli::jq_worker::current_runner(),
             override_provider: None,
             override_journal: None,
         }
@@ -173,12 +181,26 @@ impl Setup {
             .map(|a| a.provider.slug().to_owned())
             .unwrap_or_else(|| "unconfigured".to_owned());
 
+        let allowed_dirs = resolve_dirs(
+            profile,
+            saved_profile.as_ref(),
+            sources.approvals.as_deref(),
+            &mut warnings,
+        );
+
         let config = ServerConfig {
             profile: profile.to_owned(),
             provider_label,
             max_response_bytes: saved_profile.as_ref().and_then(|p| p.max_response_bytes),
             max_read_bytes: saved_profile.as_ref().and_then(|p| p.max_read_bytes),
             max_write_bytes: saved_profile.as_ref().and_then(|p| p.max_write_bytes),
+            allowed_dirs,
+            allow_hash_on_meta: saved_profile.as_ref().is_some_and(|p| p.allow_hash_on_meta),
+            max_hash_bytes: saved_profile
+                .as_ref()
+                .and_then(|p| p.max_hash_bytes)
+                .unwrap_or(DEFAULT_MAX_HASH_BYTES),
+            jq: sources.jq.clone(),
             ..ServerConfig::default()
         };
 
@@ -207,5 +229,31 @@ impl Setup {
 
     pub fn server(&self) -> StorageServer {
         self.server.clone()
+    }
+}
+
+/// Resolve `allow_path` directories from the profile, intersected with OS owner approvals.
+///
+/// If no directories are configured or approved, local filesystem exchange (`download_to_local`,
+/// `upload_from_local`) stays disabled.
+pub fn resolve_dirs(
+    profile: &str,
+    saved: Option<&Profile>,
+    approvals: Option<&dyn ApprovalStore>,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let configured = saved.map(Profile::access).unwrap_or_default();
+    match approval::verify(approvals, profile, &configured) {
+        Ok(verified) => {
+            warnings.extend(verified.warning(BIN, profile));
+            verified.effective.allow_path
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "the allowed directories of profile `{profile}` are invalid ({err}); local file \
+                 exchange is disabled. Fix them in `{BIN} ui`"
+            ));
+            Vec::new()
+        }
     }
 }

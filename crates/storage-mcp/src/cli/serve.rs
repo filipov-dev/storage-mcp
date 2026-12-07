@@ -1,4 +1,6 @@
-//! `storage-mcp serve` — stdio MCP server for one storage profile.
+//! `storage-mcp serve` — stdio and Streamable HTTP MCP server for one storage profile.
+
+use std::path::PathBuf;
 
 use anyhow::{Context, anyhow, bail};
 use clap::Args;
@@ -14,6 +16,9 @@ use crate::approved::BIN;
 use crate::profiles::ProfileRepo;
 use crate::setup::{DEFAULT_PROFILE, PROFILE_ENV, Setup, Sources};
 
+mod credentials_file;
+mod http_server;
+
 pub const DEFAULT_LOG_LEVEL: &str = "warn";
 
 /// Protocol / HTTP crates capped at `warn` so tokens, headers and file bodies are never logged.
@@ -26,19 +31,36 @@ By default nothing in the storage is visible to the agent until you grant access
 or files in `storage-mcp ui`. Policy changes take effect on the next tool call without \
 restarting the server.
 
-Logs go to stderr only (stdout carries the MCP protocol).";
+HTTP mode (`--http-config <FILE>`): serves stateless Streamable HTTP at POST /mcp and GET /health \
+(default listen 127.0.0.1:8770) using Bearer SHA-256 client tokens (`[[tokens]]`) and credentials \
+from `profile` or a container secret `credentials_file` (mode 0600/0400).
+
+Logs go to stderr only (stdout carries the MCP protocol in stdio mode).";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = SERVE_HELP)]
 pub struct ServeArgs {
-    /// Profile (one storage account).
-    #[arg(long, env = PROFILE_ENV, default_value = DEFAULT_PROFILE)]
-    pub profile: String,
+    /// Profile (one storage account) [default: default].
+    #[arg(long, env = PROFILE_ENV)]
+    pub profile: Option<String>,
+    /// Serve MCP over Streamable HTTP instead of stdio using this TOML config file.
+    #[arg(long, value_name = "FILE")]
+    pub http_config: Option<PathBuf>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    let setup = load_setup(&args.profile)?;
-    tracing::info!(profile = %args.profile, "starting the storage MCP server");
+    if let Some(path) = &args.http_config {
+        if args.profile.is_some() {
+            bail!(
+                "--http-config cannot be used with --profile or {PROFILE_ENV}: name the \
+                 profile in the HTTP config file (`profile = \"<name>\"`)"
+            );
+        }
+        return http_server::run_from_file(path).await;
+    }
+    let profile = args.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    let setup = load_setup(profile)?;
+    tracing::info!(profile, "starting the storage MCP server");
     let running = setup
         .server()
         .serve(stdio())
@@ -111,4 +133,50 @@ fn is_target(target: &str, prefix: &str) -> bool {
     target
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    #[test]
+    fn serve_args_parses_stdio_and_http_modes() {
+        let default = TestCli::try_parse_from(["serve"]).unwrap();
+        assert_eq!(default.serve.profile, None);
+        assert_eq!(default.serve.http_config, None);
+
+        let prof = TestCli::try_parse_from(["serve", "--profile", "work"]).unwrap();
+        assert_eq!(prof.serve.profile.as_deref(), Some("work"));
+        assert_eq!(prof.serve.http_config, None);
+
+        let http = TestCli::try_parse_from(["serve", "--http-config", "/etc/http.toml"]).unwrap();
+        assert_eq!(http.serve.profile, None);
+        assert_eq!(
+            http.serve.http_config.as_deref(),
+            Some(std::path::Path::new("/etc/http.toml"))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_profile_together_with_http_config() {
+        let err = run(ServeArgs {
+            profile: Some("work".to_owned()),
+            http_config: Some(PathBuf::from("/etc/http.toml")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--http-config cannot be used with --profile"),
+            "{err}"
+        );
+    }
 }

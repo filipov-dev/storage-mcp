@@ -2,6 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use sha2::{Digest as _, Sha256};
 use storage_api::config::{ProviderKind, StorageAccountConfig};
 use storage_api::credentials::{MemoryCredentialStore, SecretKind};
 use storage_api::error::StorageError;
@@ -248,4 +249,80 @@ async fn cdn_redirect_strips_authorization_and_shares_are_unsupported() {
         provider.revoke_share(&target, None).await,
         Err(StorageError::Unsupported(_))
     ));
+}
+
+#[tokio::test]
+async fn stream_sha256_delegates_to_webdav_and_enriches_auth_errors() {
+    let mailru = MockServer::start().await;
+    let cdn = MockServer::start().await;
+
+    let auth = basic_auth_header("user@mail.ru", "app-pass-xyz");
+    let payload = b"mailru-streaming-sha256-content";
+    let expected_sha256 = hex::encode(Sha256::digest(payload));
+    let cdn_url = format!("{}/cdn/blob.dat", cdn.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/blob.dat"))
+        .and(header("Authorization", auth.as_str()))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", cdn_url.as_str()))
+        .expect(1)
+        .mount(&mailru)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/cdn/blob.dat"))
+        .respond_with(move |req: &Request| {
+            if req.headers.contains_key("authorization") {
+                ResponseTemplate::new(500).set_body_string("leaked auth header")
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(payload.to_vec())
+            }
+        })
+        .expect(1)
+        .mount(&cdn)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/too-big.dat"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'z'; 100]))
+        .expect(1)
+        .mount(&mailru)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/unauth.dat"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("denied"))
+        .expect(1)
+        .mount(&mailru)
+        .await;
+
+    let provider =
+        MailRuProvider::new_for_test(&mailru.uri(), "user@mail.ru", "app-pass-xyz").unwrap();
+
+    let hashed = provider
+        .stream_sha256(&NodeRef::path("/blob.dat").unwrap(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(hashed.sha256, expected_sha256);
+    assert_eq!(hashed.bytes, payload.len() as u64);
+
+    let too_large = provider
+        .stream_sha256(&NodeRef::path("/too-big.dat").unwrap(), 32)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        too_large,
+        StorageError::TooLarge { limit: 32, .. }
+    ));
+
+    let unauth = provider
+        .stream_sha256(&NodeRef::path("/unauth.dat").unwrap(), 1024)
+        .await
+        .unwrap_err();
+    match unauth {
+        StorageError::Unauthorized(msg) => {
+            assert!(msg.contains("app password"), "missing guidance: {msg}");
+        }
+        other => panic!("expected Unauthorized, got {other:?}"),
+    }
 }

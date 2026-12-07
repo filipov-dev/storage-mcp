@@ -728,3 +728,267 @@ async fn maps_yandex_error_codes_and_redacts_secrets() {
         }
     ));
 }
+
+#[tokio::test]
+async fn stream_sha256_streams_without_auth_and_enforces_limit() {
+    let (server, provider) = setup().await;
+    let payload = b"hello yandex stream";
+    // SHA-256("hello yandex stream") computed offline
+    let expected_sha256 = {
+        use sha2::{Digest as _, Sha256};
+        hex::encode(Sha256::digest(payload))
+    };
+
+    let signed_href = format!("{}/dl/hash-file?sig=secret_hash_sig", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/resources/download"))
+        .and(query_param("path", "/archive.bin"))
+        .and(header("authorization", format!("OAuth {TEST_TOKEN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "href": signed_href,
+            "method": "GET",
+            "templated": false
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/dl/hash-file"))
+        .and(NoAuthorizationHeader)
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.to_vec()))
+        .mount(&server)
+        .await;
+
+    let res = provider
+        .stream_sha256(&NodeRef::path("/archive.bin").unwrap(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(res.sha256, expected_sha256);
+    assert_eq!(res.bytes, payload.len() as u64);
+
+    let err = provider
+        .stream_sha256(&NodeRef::path("/archive.bin").unwrap(), 5)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::TooLarge { limit: 5, .. }));
+}
+
+#[tokio::test]
+async fn trash_list_restore_and_purge() {
+    let (server, provider) = setup().await;
+
+    // list_trash page 1
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/trash/resources"))
+        .and(query_param("path", "trash:/"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "0"))
+        .and(header("authorization", format!("OAuth {TEST_TOKEN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "trash",
+            "path": "trash:/",
+            "type": "dir",
+            "_embedded": {
+                "total": 3,
+                "offset": 0,
+                "limit": 2,
+                "items": [
+                    {
+                        "name": "old.txt",
+                        "path": "trash:/old.txt_abc",
+                        "origin_path": "disk:/Work/old.txt",
+                        "type": "file",
+                        "size": 128,
+                        "deleted": "2026-03-01T10:00:00+00:00",
+                        "modified": "2026-02-01T10:00:00+00:00"
+                    },
+                    {
+                        "name": "OldDir",
+                        "path": "trash:/OldDir_def",
+                        "origin_path": "disk:/OldDir",
+                        "type": "dir",
+                        "modified": "2026-03-02T12:00:00+00:00"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // list_trash page 2
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/trash/resources"))
+        .and(query_param("path", "trash:/"))
+        .and(query_param("limit", "2"))
+        .and(query_param("offset", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "trash",
+            "path": "trash:/",
+            "type": "dir",
+            "_embedded": {
+                "total": 3,
+                "offset": 2,
+                "limit": 2,
+                "items": [
+                    {
+                        "name": "last.log",
+                        "path": "trash:/last.log_xyz",
+                        "origin_path": "disk:/logs/last.log",
+                        "type": "file",
+                        "size": 42,
+                        "deleted": "2026-03-03T15:00:00+00:00"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let p1 = provider.list_trash(None, 2).await.unwrap();
+    assert_eq!(p1.entries.len(), 2);
+    assert_eq!(p1.next_cursor.as_deref(), Some("2"));
+    assert_eq!(p1.entries[0].id, "trash:/old.txt_abc");
+    assert_eq!(p1.entries[0].name, "old.txt");
+    assert_eq!(
+        p1.entries[0].original_path.as_deref(),
+        Some("/Work/old.txt")
+    );
+    assert_eq!(p1.entries[0].kind, EntryKind::File);
+    assert_eq!(p1.entries[0].size, Some(128));
+    assert_eq!(
+        p1.entries[0].deleted_at.as_deref(),
+        Some("2026-03-01T10:00:00+00:00")
+    );
+    assert_eq!(p1.entries[1].kind, EntryKind::Folder);
+    assert_eq!(p1.entries[1].size, None);
+    assert_eq!(p1.entries[1].original_path.as_deref(), Some("/OldDir"));
+    assert_eq!(
+        p1.entries[1].deleted_at.as_deref(),
+        Some("2026-03-02T12:00:00+00:00")
+    );
+
+    let p2 = provider
+        .list_trash(p1.next_cursor.as_deref(), 2)
+        .await
+        .unwrap();
+    assert_eq!(p2.entries.len(), 1);
+    assert_eq!(p2.next_cursor, None);
+    assert_eq!(p2.entries[0].name, "last.log");
+
+    // restore_trash returning 201 Created -> fetches restored entry
+    Mock::given(method("PUT"))
+        .and(path("/v1/disk/trash/resources/restore"))
+        .and(query_param("path", "trash:/old.txt_abc"))
+        .and(header("authorization", format!("OAuth {TEST_TOKEN}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "href": format!("{}/v1/disk/resources?path=disk%3A%2FWork%2Fold.txt", server.uri()),
+            "method": "GET",
+            "templated": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/resources"))
+        .and(query_param("path", "/Work/old.txt"))
+        .and(query_param("limit", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "old.txt",
+            "path": "disk:/Work/old.txt",
+            "type": "file",
+            "resource_id": "res-restored-1",
+            "size": 128
+        })))
+        .mount(&server)
+        .await;
+
+    let restored = provider.restore_trash("trash:/old.txt_abc").await.unwrap();
+    assert_eq!(restored.path.as_deref(), Some("/Work/old.txt"));
+    assert_eq!(restored.id.as_deref(), Some("res-restored-1"));
+    assert_eq!(restored.size, Some(128));
+
+    // restore_trash returning 202 Accepted -> polls async operation
+    let op_restore_href = format!("{}/v1/disk/operations/op-restore-1", server.uri());
+    Mock::given(method("PUT"))
+        .and(path("/v1/disk/trash/resources/restore"))
+        .and(query_param("path", "trash:/big.zip"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "href": op_restore_href,
+            "method": "GET",
+            "templated": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let restore_polls = Arc::new(AtomicUsize::new(0));
+    let restore_polls_clone = restore_polls.clone();
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/operations/op-restore-1"))
+        .respond_with(move |_req: &Request| {
+            let n = restore_polls_clone.fetch_add(1, Ordering::SeqCst);
+            let status = if n == 0 { "in-progress" } else { "success" };
+            ResponseTemplate::new(200).set_body_json(json!({ "status": status }))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let async_restored = provider.restore_trash("trash:/big.zip").await.unwrap();
+    assert_eq!(async_restored.name, "big.zip");
+    assert_eq!(restore_polls.load(Ordering::SeqCst), 2);
+
+    // purge_trash 204 No Content
+    Mock::given(method("DELETE"))
+        .and(path("/v1/disk/trash/resources"))
+        .and(query_param("path", "trash:/old.txt_abc"))
+        .and(header("authorization", format!("OAuth {TEST_TOKEN}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider.purge_trash("trash:/old.txt_abc").await.unwrap();
+
+    // purge_trash 202 Accepted with polling
+    let op_purge_href = format!("{}/v1/disk/operations/op-purge-1", server.uri());
+    Mock::given(method("DELETE"))
+        .and(path("/v1/disk/trash/resources"))
+        .and(query_param("path", "trash:/OldDir_def"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "href": op_purge_href,
+            "method": "GET",
+            "templated": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/disk/operations/op-purge-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "success" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider.purge_trash("trash:/OldDir_def").await.unwrap();
+
+    // Never allow wiping the entire trash root
+    for bad in ["", "   ", "/", "trash:/", "trash:///", "trash:"] {
+        assert!(
+            matches!(
+                provider.purge_trash(bad).await.unwrap_err(),
+                StorageError::InvalidInput(_)
+            ),
+            "expected InvalidInput for purge_trash({bad:?})"
+        );
+        assert!(
+            matches!(
+                provider.restore_trash(bad).await.unwrap_err(),
+                StorageError::InvalidInput(_)
+            ),
+            "expected InvalidInput for restore_trash({bad:?})"
+        );
+    }
+}

@@ -20,13 +20,14 @@ use crate::config::{
 use crate::credentials::{CredentialStore, SecretKind, SecretString};
 use crate::error::StorageError;
 use crate::model::{
-    AddressingMode, Capabilities, Entry, EntryKind, FileHashes, ListPage, NodeRef, ReadContent,
-    ShareLink, StorageInfo, join_path, normalize_path, split_parent, validate_entry_name,
+    AddressingMode, Capabilities, Entry, EntryKind, FileHashes, FileVersion, ListPage, NodeRef,
+    ReadContent, ShareLink, StorageInfo, StreamHashResult, join_path, normalize_path, split_parent,
+    validate_entry_name,
 };
 use crate::provider::StorageProvider;
 use crate::redact::{redact_text, redact_url};
 use crate::tls::{
-    DEFAULT_REQUEST_TIMEOUT, build_http_client, read_response_limited,
+    DEFAULT_REQUEST_TIMEOUT, build_http_client, hash_response_limited, read_response_limited,
     validate_endpoint_url_for_client, validate_https_url,
 };
 
@@ -503,7 +504,7 @@ impl S3Provider {
         let summary = self.redact_secrets(&raw_summary);
 
         match code.as_deref() {
-            Some("NoSuchKey") | Some("NoSuchBucket") | Some("NotFound") => {
+            Some("NoSuchKey") | Some("NoSuchBucket") | Some("NoSuchVersion") | Some("NotFound") => {
                 return StorageError::NotFound(summary);
             }
             Some("InvalidAccessKeyId")
@@ -1042,6 +1043,25 @@ impl StorageProvider for S3Provider {
         })
     }
 
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let norm_path = self.resolve_target_path(target)?;
+        if norm_path == "/" {
+            return Err(StorageError::InvalidInput("cannot hash root folder".into()));
+        }
+        let key = self.path_to_key(&norm_path);
+        let resp = self
+            .send_signed(Method::GET, Some(&key), &[], &[], &[])
+            .await?;
+        if !resp.status().is_success() {
+            return Err(self.map_error_response(resp).await);
+        }
+        hash_response_limited(resp, max_bytes).await
+    }
+
     async fn create_folder(&self, parent: &NodeRef, name: &str) -> Result<Entry, StorageError> {
         let parent_path = self.resolve_target_path(parent)?;
         let valid_name = validate_entry_name(name)?;
@@ -1226,6 +1246,87 @@ impl StorageProvider for S3Provider {
         Err(StorageError::Unsupported(
             "S3 presigned URLs are stateless and expire automatically by TTL".into(),
         ))
+    }
+
+    async fn list_versions(
+        &self,
+        target: &NodeRef,
+        limit: usize,
+    ) -> Result<Vec<FileVersion>, StorageError> {
+        let norm_path = self.resolve_target_path(target)?;
+        if norm_path == "/" {
+            return Err(StorageError::InvalidInput(
+                "cannot list versions of root folder".into(),
+            ));
+        }
+        let key = self.path_to_key(&norm_path);
+        if key.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "cannot list versions of empty S3 object key".into(),
+            ));
+        }
+
+        let max_keys = limit.clamp(1, 1000);
+        let max_keys_str = max_keys.to_string();
+        let query = [
+            ("max-keys", max_keys_str.as_str()),
+            ("prefix", key.as_str()),
+            ("versions", ""),
+        ];
+        let resp = self
+            .send_signed(Method::GET, None, &query, &[], &[])
+            .await?;
+        if !resp.status().is_success() {
+            return Err(self.map_error_response(resp).await);
+        }
+        let xml = resp.text().await.map_err(|err| {
+            StorageError::Transport(format!("failed reading S3 versions XML: {err}"))
+        })?;
+        let mut versions = parse_list_versions_result(&xml, &key)?;
+        versions.truncate(max_keys);
+        Ok(versions)
+    }
+
+    async fn read_version(
+        &self,
+        target: &NodeRef,
+        version_id: &str,
+        max_bytes: u64,
+    ) -> Result<ReadContent, StorageError> {
+        let norm_path = self.resolve_target_path(target)?;
+        if norm_path == "/" {
+            return Err(StorageError::InvalidInput(
+                "cannot read version of root folder".into(),
+            ));
+        }
+        let vid = version_id.trim();
+        if vid.is_empty() || vid.chars().any(char::is_control) {
+            return Err(StorageError::InvalidInput("invalid S3 version_id".into()));
+        }
+        let key = self.path_to_key(&norm_path);
+        if key.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "cannot read version of empty S3 object key".into(),
+            ));
+        }
+        let resp = self
+            .send_signed(Method::GET, Some(&key), &[("versionId", vid)], &[], &[])
+            .await?;
+        if !resp.status().is_success() {
+            return Err(self.map_error_response(resp).await);
+        }
+        let mime_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let bytes = read_response_limited(resp, max_bytes).await?;
+        Ok(ReadContent {
+            bytes,
+            mime_type,
+            exported_as: None,
+        })
     }
 }
 
@@ -1561,4 +1662,127 @@ fn parse_copy_object_result(xml: &str) -> (Option<String>, Option<String>) {
     }
 
     (etag, last_modified)
+}
+
+#[derive(Default)]
+struct RawS3Version {
+    key: String,
+    version_id: Option<String>,
+    last_modified: Option<String>,
+    etag: Option<String>,
+    size: Option<u64>,
+    is_latest: bool,
+}
+
+fn parse_list_versions_result(
+    xml: &str,
+    expected_key: &str,
+) -> Result<Vec<FileVersion>, StorageError> {
+    let mut reader = Reader::from_str(xml);
+    let mut versions = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut current: Option<RawS3Version> = None;
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = local_name_string(e.name().as_ref());
+                if name == "Version" {
+                    current = Some(RawS3Version::default());
+                }
+                stack.push(name);
+                text_buf.clear();
+            }
+            Ok(Event::Text(e)) => {
+                text_buf.push_str(e.as_ref());
+            }
+            Ok(Event::CData(e)) => {
+                text_buf.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                append_general_ref(&mut text_buf, &e);
+            }
+            Ok(Event::End(e)) => {
+                let name = local_name_string(e.name().as_ref());
+                let parent = stack
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|idx| stack.get(idx))
+                    .map(String::as_str);
+
+                match (parent, name.as_str()) {
+                    (Some("Version"), "Key") => {
+                        if let Some(v) = current.as_mut() {
+                            v.key = std::mem::take(&mut text_buf);
+                        }
+                    }
+                    (Some("Version"), "VersionId") => {
+                        if let Some(v) = current.as_mut() {
+                            let val = text_buf.trim().to_owned();
+                            if !val.is_empty() {
+                                v.version_id = Some(val);
+                            }
+                        }
+                    }
+                    (Some("Version"), "LastModified") => {
+                        if let Some(v) = current.as_mut() {
+                            let val = text_buf.trim().to_owned();
+                            if !val.is_empty() {
+                                v.last_modified = Some(val);
+                            }
+                        }
+                    }
+                    (Some("Version"), "ETag") => {
+                        if let Some(v) = current.as_mut() {
+                            let val = text_buf.trim().trim_matches('"').to_owned();
+                            if !val.is_empty() {
+                                v.etag = Some(val);
+                            }
+                        }
+                    }
+                    (Some("Version"), "Size") => {
+                        if let Some(v) = current.as_mut() {
+                            v.size = text_buf.trim().parse::<u64>().ok();
+                        }
+                    }
+                    (Some("Version"), "IsLatest") => {
+                        if let Some(v) = current.as_mut() {
+                            v.is_latest = text_buf.trim().eq_ignore_ascii_case("true");
+                        }
+                    }
+                    (_, "Version") => {
+                        if let Some(v) = current.take()
+                            && v.key == expected_key
+                            && let Some(version_id) = v.version_id
+                        {
+                            versions.push(FileVersion {
+                                version_id,
+                                modified_at: v.last_modified,
+                                size: v.size,
+                                is_latest: v.is_latest,
+                                hashes: FileHashes {
+                                    etag: v.etag,
+                                    ..FileHashes::default()
+                                },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+
+                text_buf.clear();
+                let _ = stack.pop();
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(StorageError::Provider(format!(
+                    "failed parsing S3 ListObjectVersions XML: {err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(versions)
 }

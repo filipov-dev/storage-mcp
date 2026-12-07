@@ -158,6 +158,18 @@ pub struct StorageAccountConfig {
     /// Default presigned URL TTL in seconds for S3 `create_share` (default 3600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_presign_ttl_secs: Option<u64>,
+    /// Google Drive: include Shared Drives (`supportsAllDrives=true&includeItemsFromAllDrives=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_include_shared_drives: Option<bool>,
+    /// Google Drive: optional specific Shared Drive ID to browse instead of My Drive `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_drive_id: Option<String>,
+    /// Microsoft Entra tenant for OneDrive / M365 / SharePoint (defaults to `"consumers"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onedrive_tenant: Option<String>,
+    /// Enable Nextcloud / ownCloud WebDAV extensions (`oc:checksums` + OCS Share API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_nextcloud_ocs: Option<bool>,
 }
 
 /// Default Mail.ru Cloud WebDAV endpoint.
@@ -182,6 +194,10 @@ impl StorageAccountConfig {
             s3_region: None,
             s3_addressing: None,
             s3_presign_ttl_secs: None,
+            google_include_shared_drives: None,
+            google_drive_id: None,
+            onedrive_tenant: None,
+            webdav_nextcloud_ocs: None,
         }
     }
 
@@ -267,6 +283,25 @@ impl StorageAccountConfig {
         {
             return Err(StorageError::InvalidInput(
                 "username contains control characters".into(),
+            ));
+        }
+        if let Some(tenant) = self
+            .onedrive_tenant
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            crate::oauth::validate_microsoft_tenant(tenant)?;
+        }
+        if let Some(drive_id) = self
+            .google_drive_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            && drive_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(StorageError::InvalidInput(
+                "google_drive_id contains invalid characters".into(),
             ));
         }
         match self.provider {

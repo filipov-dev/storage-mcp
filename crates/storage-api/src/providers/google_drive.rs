@@ -15,14 +15,15 @@ use crate::config::{ProviderKind, StorageAccountConfig};
 use crate::credentials::{CredentialStore, SecretString};
 use crate::error::StorageError;
 use crate::model::{
-    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, ListPage, NodeRef,
-    ReadContent, ShareLink, StorageInfo, join_path, normalize_path, validate_entry_name,
+    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, FileVersion,
+    ListPage, NodeRef, ReadContent, ShareLink, StorageInfo, StreamHashResult, TrashEntry,
+    TrashPage, join_path, normalize_path, validate_entry_name,
 };
 use crate::oauth::OAuthTokenManager;
 use crate::provider::StorageProvider;
 use crate::redact::{redact_text, redact_url};
 use crate::tls::{
-    DEFAULT_REQUEST_TIMEOUT, build_http_client, read_response_limited,
+    DEFAULT_REQUEST_TIMEOUT, build_http_client, hash_response_limited, read_response_limited,
     validate_endpoint_url_for_client,
 };
 
@@ -32,6 +33,9 @@ pub const DEFAULT_GOOGLE_DRIVE_BASE_URL: &str = "https://www.googleapis.com";
 const FILE_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,webViewLink";
 const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,webViewLink)";
 const RESOLVE_FIELDS: &str = "files(id,name,mimeType,size,createdTime,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,webViewLink)";
+const TRASH_LIST_FIELDS: &str =
+    "nextPageToken,files(id,name,mimeType,size,modifiedTime,trashedTime,parents)";
+const REVISIONS_FIELDS: &str = "revisions(id,modifiedTime,size,md5Checksum)";
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const DOC_MIME: &str = "application/vnd.google-apps.document";
@@ -84,6 +88,8 @@ pub struct GoogleDriveProvider {
     http: Client,
     base_url: String,
     root_path: Option<String>,
+    include_shared_drives: bool,
+    drive_id: Option<String>,
     auth: AuthSource,
 }
 
@@ -102,12 +108,21 @@ impl GoogleDriveProvider {
         }
         account.validate()?;
         let root_path = normalize_root_path(account.root_path.as_deref())?;
+        let include_shared_drives = account.google_include_shared_drives.unwrap_or(false);
+        let drive_id = account
+            .google_drive_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let token_mgr = OAuthTokenManager::from_account(profile, account, store)?;
         let http = build_http_client(DEFAULT_REQUEST_TIMEOUT)?;
         Ok(Self {
             http,
             base_url: DEFAULT_GOOGLE_DRIVE_BASE_URL.to_owned(),
             root_path,
+            include_shared_drives,
+            drive_id,
             auth: AuthSource::OAuth(Box::new(token_mgr)),
         })
     }
@@ -120,6 +135,8 @@ impl GoogleDriveProvider {
             http,
             base_url: validated.as_str().trim_end_matches('/').to_owned(),
             root_path: None,
+            include_shared_drives: false,
+            drive_id: None,
             auth: AuthSource::Static(SecretString::new(token)),
         })
     }
@@ -128,6 +145,55 @@ impl GoogleDriveProvider {
     pub fn with_root_path(mut self, root_path: &str) -> Result<Self, StorageError> {
         self.root_path = normalize_root_path(Some(root_path))?;
         Ok(self)
+    }
+
+    /// Enable or disable Google Shared Drives support (`supportsAllDrives=true`).
+    pub fn with_shared_drives(mut self, include: bool) -> Self {
+        self.include_shared_drives = include;
+        self
+    }
+
+    /// Scope browsing and search to a specific Google Shared Drive ID.
+    pub fn with_drive_id(mut self, drive_id: &str) -> Result<Self, StorageError> {
+        let trimmed = drive_id.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(StorageError::InvalidInput(
+                "google_drive_id contains invalid characters".into(),
+            ));
+        }
+        self.drive_id = Some(trimmed.to_owned());
+        Ok(self)
+    }
+
+    fn supports_all_drives(&self) -> bool {
+        self.include_shared_drives || self.drive_id.is_some()
+    }
+
+    fn effective_root_id(&self) -> &str {
+        self.drive_id.as_deref().unwrap_or("root")
+    }
+
+    fn is_root_id(&self, id: &str) -> bool {
+        id == "root" || self.drive_id.as_deref() == Some(id)
+    }
+
+    fn append_shared_drive_params(&self, url: &mut Url, is_list_or_search: bool) {
+        if !self.supports_all_drives() {
+            return;
+        }
+        let mut q = url.query_pairs_mut();
+        q.append_pair("supportsAllDrives", "true");
+        if is_list_or_search {
+            q.append_pair("includeItemsFromAllDrives", "true");
+            if let Some(did) = &self.drive_id {
+                q.append_pair("corpora", "drive");
+                q.append_pair("driveId", did);
+            }
+        }
     }
 
     fn endpoint_url(&self, path: &str) -> Result<Url, StorageError> {
@@ -200,6 +266,7 @@ impl GoogleDriveProvider {
         let encoded = encode_segment(file_id);
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded}"))?;
         url.query_pairs_mut().append_pair("fields", FILE_FIELDS);
+        self.append_shared_drive_params(&mut url, false);
         let resp = self.send_request(Method::GET, url, None, None).await?;
         resp.json::<DriveFile>()
             .await
@@ -223,6 +290,7 @@ impl GoogleDriveProvider {
             q.append_pair("fields", RESOLVE_FIELDS);
             q.append_pair("pageSize", "100");
         }
+        self.append_shared_drive_params(&mut url, true);
         let resp = self.send_request(Method::GET, url, None, None).await?;
         let list: DriveFileList = resp.json().await.map_err(|err| {
             StorageError::Provider(format!("invalid Google Drive file list JSON: {err}"))
@@ -239,12 +307,16 @@ impl GoogleDriveProvider {
                         "invalid Google Drive file id".into(),
                     ));
                 }
-                Ok(trimmed.to_owned())
+                if trimmed == "root" {
+                    Ok(self.effective_root_id().to_owned())
+                } else {
+                    Ok(trimmed.to_owned())
+                }
             }
             NodeRef::Path(raw) => {
                 let norm = normalize_path(raw)?;
                 if norm == "/" && self.root_path.is_none() {
-                    return Ok("root".to_owned());
+                    return Ok(self.effective_root_id().to_owned());
                 }
                 let entry = self.resolve_path(&norm).await?;
                 entry.id.ok_or_else(|| {
@@ -258,6 +330,7 @@ impl GoogleDriveProvider {
         let encoded = encode_segment(file_id);
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded}"))?;
         url.query_pairs_mut().append_pair("fields", "webViewLink");
+        self.append_shared_drive_params(&mut url, false);
         let resp = self.send_request(Method::GET, url, None, None).await?;
         let meta: DriveWebViewLink = resp.json().await.map_err(|err| {
             StorageError::Provider(format!("invalid Google Drive webViewLink JSON: {err}"))
@@ -272,6 +345,7 @@ impl GoogleDriveProvider {
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded}/permissions"))?;
         url.query_pairs_mut()
             .append_pair("fields", "permissions(id,type,role)");
+        self.append_shared_drive_params(&mut url, false);
         let resp = self.send_request(Method::GET, url, None, None).await?;
         let list: DrivePermissionList = resp.json().await.map_err(|err| {
             StorageError::Provider(format!("invalid Google Drive permissions JSON: {err}"))
@@ -336,7 +410,7 @@ impl StorageProvider for GoogleDriveProvider {
         };
 
         if effective == "/" {
-            let root = self.get_file_by_id("root").await?;
+            let root = self.get_file_by_id(self.effective_root_id()).await?;
             let mut entry = drive_file_to_entry(root, Some("/".to_owned()));
             if entry.name.is_empty() {
                 entry.name = "/".to_owned();
@@ -351,7 +425,7 @@ impl StorageProvider for GoogleDriveProvider {
             .map(|p| p.trim_start_matches('/').split('/').count())
             .unwrap_or(0);
 
-        let mut parent_id = "root".to_owned();
+        let mut parent_id = self.effective_root_id().to_owned();
         let mut current_logical = String::new();
         let mut resolved_entry: Option<Entry> = None;
 
@@ -418,6 +492,7 @@ impl StorageProvider for GoogleDriveProvider {
                 q.append_pair("pageToken", tok);
             }
         }
+        self.append_shared_drive_params(&mut url, true);
         let resp = self.send_request(Method::GET, url, None, None).await?;
         let list: DriveFileList = resp.json().await.map_err(|err| {
             StorageError::Provider(format!("invalid Google Drive list JSON: {err}"))
@@ -447,7 +522,12 @@ impl StorageProvider for GoogleDriveProvider {
                         "invalid Google Drive file id".into(),
                     ));
                 }
-                let file = self.get_file_by_id(trimmed).await?;
+                let effective_id = if trimmed == "root" {
+                    self.effective_root_id()
+                } else {
+                    trimmed
+                };
+                let file = self.get_file_by_id(effective_id).await?;
                 Ok(drive_file_to_entry(file, None))
             }
             NodeRef::Path(raw) => self.resolve_path(raw).await,
@@ -504,6 +584,7 @@ impl StorageProvider for GoogleDriveProvider {
                 }
                 let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
                 url.query_pairs_mut().append_pair("alt", "media");
+                self.append_shared_drive_params(&mut url, false);
                 let resp = self.send_request(Method::GET, url, None, None).await?;
                 let resp_ct = resp
                     .headers()
@@ -521,11 +602,47 @@ impl StorageProvider for GoogleDriveProvider {
         }
     }
 
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let entry = self.get_metadata(target).await?;
+        let file_id = entry
+            .id
+            .as_deref()
+            .ok_or_else(|| StorageError::Provider("Google Drive entry missing file id".into()))?;
+
+        match entry.kind {
+            EntryKind::Folder => Err(StorageError::InvalidInput("cannot hash a folder".into())),
+            EntryKind::VirtualDocument => Err(StorageError::Unsupported(
+                "cannot compute binary SHA-256 of a virtual Google document".into(),
+            )),
+            EntryKind::File => {
+                if let Some(actual) = entry.size
+                    && actual > max_bytes
+                {
+                    return Err(StorageError::TooLarge {
+                        limit: max_bytes,
+                        actual: Some(actual),
+                    });
+                }
+                let encoded_id = encode_segment(file_id);
+                let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
+                url.query_pairs_mut().append_pair("alt", "media");
+                self.append_shared_drive_params(&mut url, false);
+                let resp = self.send_request(Method::GET, url, None, None).await?;
+                hash_response_limited(resp, max_bytes).await
+            }
+        }
+    }
+
     async fn create_folder(&self, parent: &NodeRef, name: &str) -> Result<Entry, StorageError> {
         let name = validate_entry_name(name)?;
         let parent_id = self.resolve_target_id(parent).await?;
         let mut url = self.endpoint_url("/drive/v3/files")?;
         url.query_pairs_mut().append_pair("fields", FILE_FIELDS);
+        self.append_shared_drive_params(&mut url, false);
         let payload = json!({
             "name": name,
             "mimeType": FOLDER_MIME,
@@ -585,6 +702,7 @@ impl StorageProvider for GoogleDriveProvider {
                 q.append_pair("uploadType", "media");
                 q.append_pair("fields", FILE_FIELDS);
             }
+            self.append_shared_drive_params(&mut url, false);
             let resp = self
                 .send_request(Method::PATCH, url, Some(media_ct), Some(content.to_vec()))
                 .await?;
@@ -611,6 +729,7 @@ impl StorageProvider for GoogleDriveProvider {
             q.append_pair("uploadType", "multipart");
             q.append_pair("fields", FILE_FIELDS);
         }
+        self.append_shared_drive_params(&mut url, false);
         let resp = self
             .send_request(Method::POST, url, Some(&multipart_ct), Some(body))
             .await?;
@@ -631,7 +750,7 @@ impl StorageProvider for GoogleDriveProvider {
             .id
             .as_deref()
             .ok_or_else(|| StorageError::Provider("Google Drive entry missing file id".into()))?;
-        if src_id == "root" {
+        if self.is_root_id(src_id) {
             return Err(StorageError::InvalidInput("cannot move root folder".into()));
         }
         let dest_id = self.resolve_target_id(dest_parent).await?;
@@ -657,6 +776,7 @@ impl StorageProvider for GoogleDriveProvider {
                 q.append_pair("removeParents", &remove_parents.join(","));
             }
         }
+        self.append_shared_drive_params(&mut url, false);
         let payload = match &validated_name {
             Some(n) => json!({ "name": n }),
             None => json!({}),
@@ -687,6 +807,7 @@ impl StorageProvider for GoogleDriveProvider {
         let encoded_id = encode_segment(&src_id);
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}/copy"))?;
         url.query_pairs_mut().append_pair("fields", FILE_FIELDS);
+        self.append_shared_drive_params(&mut url, false);
 
         let payload = match &validated_name {
             Some(n) => json!({ "parents": [dest_id], "name": n }),
@@ -708,7 +829,7 @@ impl StorageProvider for GoogleDriveProvider {
     async fn rename_entry(&self, target: &NodeRef, new_name: &str) -> Result<Entry, StorageError> {
         let validated = validate_entry_name(new_name)?;
         let target_id = self.resolve_target_id(target).await?;
-        if target_id == "root" {
+        if self.is_root_id(&target_id) {
             return Err(StorageError::InvalidInput(
                 "cannot rename root folder".into(),
             ));
@@ -716,6 +837,7 @@ impl StorageProvider for GoogleDriveProvider {
         let encoded_id = encode_segment(&target_id);
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
         url.query_pairs_mut().append_pair("fields", FILE_FIELDS);
+        self.append_shared_drive_params(&mut url, false);
         let payload = json!({ "name": validated });
         let resp = self.send_json(Method::PATCH, url, &payload).await?;
         let file: DriveFile = resp.json().await.map_err(|err| {
@@ -726,13 +848,14 @@ impl StorageProvider for GoogleDriveProvider {
 
     async fn delete_entry(&self, target: &NodeRef) -> Result<(), StorageError> {
         let target_id = self.resolve_target_id(target).await?;
-        if target_id == "root" {
+        if self.is_root_id(&target_id) {
             return Err(StorageError::InvalidInput(
                 "cannot delete root folder".into(),
             ));
         }
         let encoded_id = encode_segment(&target_id);
-        let url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
+        let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
+        self.append_shared_drive_params(&mut url, false);
         let payload = json!({ "trashed": true });
         let _ = self.send_json(Method::PATCH, url, &payload).await?;
         Ok(())
@@ -771,6 +894,7 @@ impl StorageProvider for GoogleDriveProvider {
         let encoded_id = encode_segment(&target_id);
         let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}/permissions"))?;
         url.query_pairs_mut().append_pair("fields", "id,type,role");
+        self.append_shared_drive_params(&mut url, false);
         let payload = json!({
             "type": "anyone",
             "role": "reader",
@@ -802,21 +926,234 @@ impl StorageProvider for GoogleDriveProvider {
                 return Err(StorageError::InvalidInput("invalid permission id".into()));
             }
             let encoded_perm = encode_segment(trimmed);
-            let url = self.endpoint_url(&format!(
+            let mut url = self.endpoint_url(&format!(
                 "/drive/v3/files/{encoded_id}/permissions/{encoded_perm}"
             ))?;
+            self.append_shared_drive_params(&mut url, false);
             let _ = self.send_request(Method::DELETE, url, None, None).await?;
             return Ok(());
         }
         let perms = self.fetch_permissions(&target_id).await?;
         for perm in perms.into_iter().filter(|p| p.perm_type == "anyone") {
             let encoded_perm = encode_segment(&perm.id);
-            let url = self.endpoint_url(&format!(
+            let mut url = self.endpoint_url(&format!(
                 "/drive/v3/files/{encoded_id}/permissions/{encoded_perm}"
             ))?;
+            self.append_shared_drive_params(&mut url, false);
             let _ = self.send_request(Method::DELETE, url, None, None).await?;
         }
         Ok(())
+    }
+
+    async fn search(
+        &self,
+        root: &NodeRef,
+        query: &str,
+        max_results: usize,
+        _max_depth: usize,
+    ) -> Result<Vec<Entry>, StorageError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidInput("search query is empty".into()));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(StorageError::InvalidInput(
+                "search query contains control characters".into(),
+            ));
+        }
+
+        let is_root_scope = match root {
+            NodeRef::Path(p) => normalize_path(p)? == "/" && self.root_path.is_none(),
+            NodeRef::Id(id) => self.is_root_id(id.trim()),
+        };
+
+        let escaped_query = escape_drive_query_literal(trimmed);
+        let drive_query = if is_root_scope {
+            format!("name contains '{escaped_query}' and trashed = false")
+        } else {
+            let parent_id = self.resolve_target_id(root).await?;
+            format!(
+                "'{}' in parents and name contains '{escaped_query}' and trashed = false",
+                escape_drive_query_literal(&parent_id)
+            )
+        };
+
+        let page_size = max_results.clamp(1, MAX_PAGE_SIZE);
+        let mut url = self.endpoint_url("/drive/v3/files")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("q", &drive_query);
+            q.append_pair("pageSize", &page_size.to_string());
+            q.append_pair("fields", RESOLVE_FIELDS);
+        }
+        self.append_shared_drive_params(&mut url, true);
+        let resp = self.send_request(Method::GET, url, None, None).await?;
+        let list: DriveFileList = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Google Drive search JSON: {err}"))
+        })?;
+        Ok(list
+            .files
+            .into_iter()
+            .map(|f| drive_file_to_entry(f, None))
+            .collect())
+    }
+
+    async fn list_trash(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<TrashPage, StorageError> {
+        let page_size = limit.clamp(1, MAX_PAGE_SIZE);
+        let mut url = self.endpoint_url("/drive/v3/files")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("q", "trashed = true");
+            q.append_pair("pageSize", &page_size.to_string());
+            q.append_pair("fields", TRASH_LIST_FIELDS);
+            if let Some(tok) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+                q.append_pair("pageToken", tok);
+            }
+        }
+        self.append_shared_drive_params(&mut url, true);
+        let resp = self.send_request(Method::GET, url, None, None).await?;
+        let list: DriveFileList = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Google Drive trash list JSON: {err}"))
+        })?;
+        let entries = list
+            .files
+            .into_iter()
+            .map(|f| {
+                let mime_ref = f.mime_type.as_deref();
+                let kind = if mime_ref == Some(FOLDER_MIME) {
+                    EntryKind::Folder
+                } else if virtual_doc_exports(mime_ref).is_some() {
+                    EntryKind::VirtualDocument
+                } else {
+                    EntryKind::File
+                };
+                let size = match kind {
+                    EntryKind::File => f.size,
+                    EntryKind::Folder | EntryKind::VirtualDocument => None,
+                };
+                let deleted_at = f
+                    .trashed_time
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| f.modified_time.filter(|s| !s.is_empty()));
+                TrashEntry {
+                    id: f.id,
+                    name: f.name,
+                    original_path: None,
+                    kind,
+                    size,
+                    deleted_at,
+                }
+            })
+            .collect();
+        Ok(TrashPage {
+            entries,
+            next_cursor: list.next_page_token.filter(|s| !s.is_empty()),
+        })
+    }
+
+    async fn restore_trash(&self, trash_id: &str) -> Result<Entry, StorageError> {
+        let trimmed = trash_id.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) || self.is_root_id(trimmed) {
+            return Err(StorageError::InvalidInput("invalid trash file id".into()));
+        }
+        let encoded_id = encode_segment(trimmed);
+        let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
+        url.query_pairs_mut().append_pair("fields", FILE_FIELDS);
+        self.append_shared_drive_params(&mut url, false);
+        let payload = json!({ "trashed": false });
+        let resp = self.send_json(Method::PATCH, url, &payload).await?;
+        let file: DriveFile = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Google Drive restore JSON: {err}"))
+        })?;
+        Ok(drive_file_to_entry(file, None))
+    }
+
+    async fn purge_trash(&self, trash_id: &str) -> Result<(), StorageError> {
+        let trimmed = trash_id.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) || self.is_root_id(trimmed) {
+            return Err(StorageError::InvalidInput("invalid trash file id".into()));
+        }
+        let encoded_id = encode_segment(trimmed);
+        let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}"))?;
+        self.append_shared_drive_params(&mut url, false);
+        let _ = self.send_request(Method::DELETE, url, None, None).await?;
+        Ok(())
+    }
+
+    async fn list_versions(
+        &self,
+        target: &NodeRef,
+        limit: usize,
+    ) -> Result<Vec<FileVersion>, StorageError> {
+        let file_id = self.resolve_target_id(target).await?;
+        let encoded_id = encode_segment(&file_id);
+        let page_size = limit.clamp(1, MAX_PAGE_SIZE);
+        let mut url = self.endpoint_url(&format!("/drive/v3/files/{encoded_id}/revisions"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("pageSize", &page_size.to_string());
+            q.append_pair("fields", REVISIONS_FIELDS);
+        }
+        self.append_shared_drive_params(&mut url, false);
+        let resp = self.send_request(Method::GET, url, None, None).await?;
+        let list: DriveRevisionList = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Google Drive revisions JSON: {err}"))
+        })?;
+        let total = list.revisions.len();
+        let mut versions: Vec<FileVersion> = list
+            .revisions
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rev)| FileVersion {
+                version_id: rev.id,
+                modified_at: rev.modified_time.filter(|s| !s.is_empty()),
+                size: rev.size,
+                is_latest: idx + 1 == total,
+                hashes: FileHashes {
+                    md5: rev.md5_checksum.filter(|s| !s.is_empty()),
+                    ..FileHashes::default()
+                },
+            })
+            .collect();
+        versions.reverse();
+        Ok(versions)
+    }
+
+    async fn read_version(
+        &self,
+        target: &NodeRef,
+        version_id: &str,
+        max_bytes: u64,
+    ) -> Result<ReadContent, StorageError> {
+        let trimmed_ver = version_id.trim();
+        if trimmed_ver.is_empty() || trimmed_ver.chars().any(char::is_control) {
+            return Err(StorageError::InvalidInput("invalid revision id".into()));
+        }
+        let file_id = self.resolve_target_id(target).await?;
+        let encoded_id = encode_segment(&file_id);
+        let encoded_ver = encode_segment(trimmed_ver);
+        let mut url = self.endpoint_url(&format!(
+            "/drive/v3/files/{encoded_id}/revisions/{encoded_ver}"
+        ))?;
+        url.query_pairs_mut().append_pair("alt", "media");
+        self.append_shared_drive_params(&mut url, false);
+        let resp = self.send_request(Method::GET, url, None, None).await?;
+        let mime_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let bytes = read_response_limited(resp, max_bytes).await?;
+        Ok(ReadContent {
+            bytes,
+            mime_type,
+            exported_as: None,
+        })
     }
 }
 
@@ -1096,6 +1433,8 @@ struct DriveFile {
     created_time: Option<String>,
     #[serde(rename = "modifiedTime", default)]
     modified_time: Option<String>,
+    #[serde(rename = "trashedTime", default)]
+    trashed_time: Option<String>,
     #[serde(rename = "md5Checksum", default)]
     md5_checksum: Option<String>,
     #[serde(rename = "sha1Checksum", default)]
@@ -1128,6 +1467,23 @@ struct DrivePermission {
     perm_type: String,
     #[serde(default)]
     role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveRevisionList {
+    #[serde(default)]
+    revisions: Vec<DriveRevision>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveRevision {
+    id: String,
+    #[serde(rename = "modifiedTime", default)]
+    modified_time: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    size: Option<u64>,
+    #[serde(rename = "md5Checksum", default)]
+    md5_checksum: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

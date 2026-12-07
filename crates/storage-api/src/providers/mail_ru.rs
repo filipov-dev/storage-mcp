@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use crate::config::{MAIL_RU_WEBDAV_URL, ProviderKind, StorageAccountConfig, WebDavAuthMethod};
 use crate::credentials::{CredentialStore, SecretString};
 use crate::error::StorageError;
-use crate::model::{Capabilities, Entry, ListPage, NodeRef, ReadContent, ShareLink, StorageInfo};
+use crate::model::{
+    Capabilities, Entry, ListPage, NodeRef, ReadContent, ShareLink, StorageInfo, StreamHashResult,
+};
 use crate::provider::StorageProvider;
 use crate::providers::webdav::{WebDavCredentials, WebDavProvider};
 
@@ -44,6 +46,7 @@ impl MailRuProvider {
             cfg.endpoint = Some(MAIL_RU_WEBDAV_URL.to_owned());
         }
         cfg.webdav_auth = Some(WebDavAuthMethod::Basic);
+        cfg.webdav_nextcloud_ocs = Some(false);
 
         let inner = WebDavProvider::from_account(profile, &cfg, store)?;
         Ok(Self(inner))
@@ -121,6 +124,17 @@ impl StorageProvider for MailRuProvider {
     ) -> Result<ReadContent, StorageError> {
         self.0
             .read_content(target, max_bytes, export_mime)
+            .await
+            .map_err(Self::enrich_error)
+    }
+
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        self.0
+            .stream_sha256(target, max_bytes)
             .await
             .map_err(Self::enrich_error)
     }

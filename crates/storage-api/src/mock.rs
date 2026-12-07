@@ -9,11 +9,19 @@ use sha2::{Digest as _, Sha256};
 use crate::config::ProviderKind;
 use crate::error::StorageError;
 use crate::model::{
-    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, ListPage, NodeRef,
-    ReadContent, ShareLink, StorageInfo, join_path, normalize_path, split_parent,
-    validate_entry_name,
+    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, FileVersion,
+    ListPage, NodeRef, ReadContent, ShareLink, StorageInfo, TrashEntry, TrashPage, join_path,
+    normalize_path, split_parent, validate_entry_name,
 };
 use crate::provider::StorageProvider;
+
+#[derive(Debug, Clone)]
+struct MockVersion {
+    version_id: String,
+    modified_at: String,
+    content: Vec<u8>,
+    hashes: FileHashes,
+}
 
 #[derive(Debug, Clone)]
 struct MockNode {
@@ -21,6 +29,7 @@ struct MockNode {
     content: Vec<u8>,
     exports: BTreeMap<String, Vec<u8>>,
     shares: Vec<ShareLink>,
+    versions: Vec<MockVersion>,
 }
 
 /// Configurable in-memory storage provider supporting both path-based and id-based tests.
@@ -29,6 +38,7 @@ pub struct MockStorageProvider {
     addressing: AddressingMode,
     supports_share: bool,
     nodes: Mutex<Vec<MockNode>>,
+    trash: Mutex<Vec<MockNode>>,
     next_id: Mutex<u64>,
 }
 
@@ -53,12 +63,14 @@ impl MockStorageProvider {
             content: Vec::new(),
             exports: BTreeMap::new(),
             shares: Vec::new(),
+            versions: Vec::new(),
         };
         Self {
             kind,
             addressing,
             supports_share,
             nodes: Mutex::new(vec![root]),
+            trash: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
         }
     }
@@ -95,6 +107,7 @@ impl MockStorageProvider {
             content: Vec::new(),
             exports: BTreeMap::new(),
             shares: Vec::new(),
+            versions: Vec::new(),
         };
         self.nodes.lock().unwrap().push(node);
         id
@@ -130,6 +143,7 @@ impl MockStorageProvider {
             content: content.to_vec(),
             exports: BTreeMap::new(),
             shares: Vec::new(),
+            versions: Vec::new(),
         };
         self.nodes.lock().unwrap().push(node);
         id
@@ -174,6 +188,7 @@ impl MockStorageProvider {
             content: Vec::new(),
             exports,
             shares: Vec::new(),
+            versions: Vec::new(),
         };
         self.nodes.lock().unwrap().push(node);
         id
@@ -380,6 +395,7 @@ impl StorageProvider for MockStorageProvider {
             content: Vec::new(),
             exports: BTreeMap::new(),
             shares: Vec::new(),
+            versions: Vec::new(),
         });
         Ok(entry)
     }
@@ -414,6 +430,20 @@ impl StorageProvider for MockStorageProvider {
             if !overwrite {
                 return Err(StorageError::AlreadyExists(new_path));
             }
+            let prev_vid = format!("v{}", existing.versions.len() + 1);
+            let prev_content = existing.content.clone();
+            let prev_hashes = existing.entry.hashes.clone();
+            let prev_mod = existing
+                .entry
+                .modified_at
+                .clone()
+                .unwrap_or_else(|| "2026-01-02T00:00:00Z".into());
+            existing.versions.push(MockVersion {
+                version_id: prev_vid,
+                modified_at: prev_mod,
+                content: prev_content,
+                hashes: prev_hashes,
+            });
             existing.content = content.to_vec();
             existing.entry.size = Some(content.len() as u64);
             existing.entry.hashes.sha256 = Some(sha256);
@@ -445,6 +475,7 @@ impl StorageProvider for MockStorageProvider {
             content: content.to_vec(),
             exports: BTreeMap::new(),
             shares: Vec::new(),
+            versions: Vec::new(),
         });
         Ok(entry)
     }
@@ -551,7 +582,8 @@ impl StorageProvider for MockStorageProvider {
             return Err(StorageError::InvalidInput("cannot delete root".into()));
         }
         let is_folder = nodes[idx].entry.kind == EntryKind::Folder;
-        nodes.remove(idx);
+        let removed = nodes.remove(idx);
+        self.trash.lock().unwrap().push(removed);
         if is_folder && !path.is_empty() {
             let prefix = format!("{path}/");
             nodes.retain(|n| {
@@ -617,5 +649,129 @@ impl StorageProvider for MockStorageProvider {
             nodes[idx].shares.clear();
         }
         Ok(())
+    }
+
+    async fn list_trash(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<TrashPage, StorageError> {
+        let trash = self.trash.lock().unwrap();
+        let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+        let limit = limit.max(1);
+        let end = (offset + limit).min(trash.len());
+        let entries = trash[offset.min(trash.len())..end]
+            .iter()
+            .map(|n| TrashEntry {
+                id: n
+                    .entry
+                    .id
+                    .clone()
+                    .or_else(|| n.entry.path.clone())
+                    .unwrap_or_else(|| n.entry.name.clone()),
+                name: n.entry.name.clone(),
+                original_path: n.entry.path.clone(),
+                kind: n.entry.kind,
+                size: n.entry.size,
+                deleted_at: Some("2026-01-04T00:00:00Z".into()),
+            })
+            .collect();
+        let next_cursor = (end < trash.len()).then(|| end.to_string());
+        Ok(TrashPage {
+            entries,
+            next_cursor,
+        })
+    }
+
+    async fn restore_trash(&self, trash_id: &str) -> Result<Entry, StorageError> {
+        let mut trash = self.trash.lock().unwrap();
+        let pos = trash
+            .iter()
+            .position(|n| {
+                n.entry.id.as_deref() == Some(trash_id) || n.entry.path.as_deref() == Some(trash_id)
+            })
+            .ok_or_else(|| StorageError::NotFound(format!("trash `{trash_id}`")))?;
+        let restored = trash.remove(pos);
+        let entry = restored.entry.clone();
+        self.nodes.lock().unwrap().push(restored);
+        Ok(entry)
+    }
+
+    async fn purge_trash(&self, trash_id: &str) -> Result<(), StorageError> {
+        let mut trash = self.trash.lock().unwrap();
+        let pos = trash
+            .iter()
+            .position(|n| {
+                n.entry.id.as_deref() == Some(trash_id) || n.entry.path.as_deref() == Some(trash_id)
+            })
+            .ok_or_else(|| StorageError::NotFound(format!("trash `{trash_id}`")))?;
+        trash.remove(pos);
+        Ok(())
+    }
+
+    async fn list_versions(
+        &self,
+        target: &NodeRef,
+        limit: usize,
+    ) -> Result<Vec<FileVersion>, StorageError> {
+        let nodes = self.nodes.lock().unwrap();
+        let idx = Self::resolve_index(&nodes, target)?;
+        let node = &nodes[idx];
+        if node.entry.kind != EntryKind::File {
+            return Err(StorageError::InvalidInput("target is not a file".into()));
+        }
+        let mut out: Vec<FileVersion> = node
+            .versions
+            .iter()
+            .map(|v| FileVersion {
+                version_id: v.version_id.clone(),
+                modified_at: Some(v.modified_at.clone()),
+                size: Some(v.content.len() as u64),
+                is_latest: false,
+                hashes: v.hashes.clone(),
+            })
+            .collect();
+        out.push(FileVersion {
+            version_id: "latest".into(),
+            modified_at: node.entry.modified_at.clone(),
+            size: Some(node.content.len() as u64),
+            is_latest: true,
+            hashes: node.entry.hashes.clone(),
+        });
+        out.reverse();
+        out.truncate(limit.max(1));
+        Ok(out)
+    }
+
+    async fn read_version(
+        &self,
+        target: &NodeRef,
+        version_id: &str,
+        max_bytes: u64,
+    ) -> Result<ReadContent, StorageError> {
+        let nodes = self.nodes.lock().unwrap();
+        let idx = Self::resolve_index(&nodes, target)?;
+        let node = &nodes[idx];
+        let bytes = if version_id == "latest" {
+            &node.content
+        } else {
+            &node
+                .versions
+                .iter()
+                .find(|v| v.version_id == version_id)
+                .ok_or_else(|| StorageError::NotFound(format!("version `{version_id}`")))?
+                .content
+        };
+        if (bytes.len() as u64) > max_bytes {
+            return Err(StorageError::TooLarge {
+                limit: max_bytes,
+                actual: Some(bytes.len() as u64),
+            });
+        }
+        Ok(ReadContent {
+            bytes: bytes.clone(),
+            mime_type: node.entry.mime_type.clone(),
+            exported_as: None,
+        })
     }
 }

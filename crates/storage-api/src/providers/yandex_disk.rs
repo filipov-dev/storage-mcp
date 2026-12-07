@@ -15,14 +15,15 @@ use crate::credentials::{CredentialStore, SecretString};
 use crate::error::StorageError;
 use crate::model::{
     AddressingMode, Capabilities, Entry, EntryKind, FileHashes, ListPage, NodeRef, ReadContent,
-    ShareLink, StorageInfo, join_path, normalize_path, split_parent, validate_entry_name,
+    ShareLink, StorageInfo, StreamHashResult, TrashEntry, TrashPage, join_path, normalize_path,
+    split_parent, validate_entry_name,
 };
 use crate::oauth::OAuthTokenManager;
 use crate::provider::StorageProvider;
 use crate::redact::redact_text;
 use crate::tls::{
     DEFAULT_REQUEST_TIMEOUT, build_http_client, build_redirecting_http_client,
-    read_response_limited, validate_endpoint_url_for_client,
+    hash_response_limited, read_response_limited, validate_endpoint_url_for_client,
 };
 
 /// Default Yandex Disk REST API base URL.
@@ -310,6 +311,57 @@ impl YandexDiskProvider {
         Ok(())
     }
 
+    async fn fetch_download_response(&self, target: &NodeRef) -> Result<Response, StorageError> {
+        let logical = self.resolve_logical_path(target)?;
+        let remote = self.to_remote_path(&logical)?;
+
+        let mut url = self.endpoint_url("/resources/download")?;
+        url.query_pairs_mut().append_pair("path", &remote);
+        let resp = self.send_api(Method::GET, url).await?;
+        let link: YandexLink = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Yandex Disk download link JSON: {err}"))
+        })?;
+
+        let safe_href = redact_href(&link.href);
+        let download_url =
+            validate_endpoint_url_for_client(&link.href, self.allow_http).map_err(|err| {
+                StorageError::Provider(format!(
+                    "invalid Yandex Disk download URL ({safe_href}): {err}"
+                ))
+            })?;
+
+        // Follow the signed download URL WITHOUT sending the OAuth Authorization header.
+        let dl_resp = self
+            .transfer_http
+            .get(download_url)
+            .send()
+            .await
+            .map_err(|err| {
+                StorageError::Transport(format!(
+                    "download from {safe_href} failed: {}",
+                    sanitize_transfer_error(&err.to_string(), &link.href, &safe_href)
+                ))
+            })?;
+
+        if !dl_resp.status().is_success() {
+            let status = dl_resp.status();
+            let retry_after = parse_retry_after(&dl_resp);
+            let body = dl_resp.text().await.unwrap_or_default();
+            let safe_body = sanitize_transfer_error(&body, &link.href, &safe_href);
+            return Err(map_status_fallback(
+                status,
+                &format!(
+                    "download from {safe_href} returned HTTP {}: {}",
+                    status.as_u16(),
+                    truncate(&safe_body, 300)
+                ),
+                retry_after,
+            ));
+        }
+
+        Ok(dl_resp)
+    }
+
     async fn transfer_entry(
         &self,
         endpoint_suffix: &str,
@@ -435,52 +487,7 @@ impl StorageProvider for YandexDiskProvider {
         max_bytes: u64,
         _export_mime: Option<&str>,
     ) -> Result<ReadContent, StorageError> {
-        let logical = self.resolve_logical_path(target)?;
-        let remote = self.to_remote_path(&logical)?;
-
-        let mut url = self.endpoint_url("/resources/download")?;
-        url.query_pairs_mut().append_pair("path", &remote);
-        let resp = self.send_api(Method::GET, url).await?;
-        let link: YandexLink = resp.json().await.map_err(|err| {
-            StorageError::Provider(format!("invalid Yandex Disk download link JSON: {err}"))
-        })?;
-
-        let safe_href = redact_href(&link.href);
-        let download_url =
-            validate_endpoint_url_for_client(&link.href, self.allow_http).map_err(|err| {
-                StorageError::Provider(format!(
-                    "invalid Yandex Disk download URL ({safe_href}): {err}"
-                ))
-            })?;
-
-        // Follow the signed download URL WITHOUT sending the OAuth Authorization header.
-        let dl_resp = self
-            .transfer_http
-            .get(download_url)
-            .send()
-            .await
-            .map_err(|err| {
-                StorageError::Transport(format!(
-                    "download from {safe_href} failed: {}",
-                    sanitize_transfer_error(&err.to_string(), &link.href, &safe_href)
-                ))
-            })?;
-
-        if !dl_resp.status().is_success() {
-            let status = dl_resp.status();
-            let retry_after = parse_retry_after(&dl_resp);
-            let body = dl_resp.text().await.unwrap_or_default();
-            let safe_body = sanitize_transfer_error(&body, &link.href, &safe_href);
-            return Err(map_status_fallback(
-                status,
-                &format!(
-                    "download from {safe_href} returned HTTP {}: {}",
-                    status.as_u16(),
-                    truncate(&safe_body, 300)
-                ),
-                retry_after,
-            ));
-        }
+        let dl_resp = self.fetch_download_response(target).await?;
 
         let mime_type = dl_resp
             .headers()
@@ -495,6 +502,15 @@ impl StorageProvider for YandexDiskProvider {
             mime_type,
             exported_as: None,
         })
+    }
+
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let dl_resp = self.fetch_download_response(target).await?;
+        hash_response_limited(dl_resp, max_bytes).await
     }
 
     async fn create_folder(&self, parent: &NodeRef, name: &str) -> Result<Entry, StorageError> {
@@ -673,6 +689,169 @@ impl StorageProvider for YandexDiskProvider {
         let _ = self.send_api(Method::PUT, url).await?;
         Ok(())
     }
+
+    async fn list_trash(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<TrashPage, StorageError> {
+        let offset: usize = match cursor {
+            Some(c) if !c.trim().is_empty() => c.trim().parse().map_err(|_| {
+                StorageError::InvalidInput(format!("invalid pagination cursor `{c}`"))
+            })?,
+            _ => 0,
+        };
+        let page_limit = limit.clamp(1, MAX_LIST_LIMIT);
+        let mut url = self.endpoint_url("/trash/resources")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("path", "trash:/");
+            q.append_pair("limit", &page_limit.to_string());
+            q.append_pair("offset", &offset.to_string());
+        }
+        let resp = self.send_api(Method::GET, url).await?;
+        let res: YandexResource = resp.json().await.map_err(|err| {
+            StorageError::Provider(format!("invalid Yandex Disk trash JSON: {err}"))
+        })?;
+        let Some(embedded) = res.embedded else {
+            return Ok(TrashPage::default());
+        };
+        let item_count = embedded.items.len();
+        let effective_offset = embedded.offset.unwrap_or(offset);
+        let next_offset = effective_offset.saturating_add(item_count);
+        let next_cursor = embedded
+            .total
+            .filter(|&total| item_count > 0 && next_offset < total)
+            .map(|_| next_offset.to_string());
+
+        let entries = embedded
+            .items
+            .into_iter()
+            .map(|item| {
+                let kind = match item.resource_type.as_str() {
+                    "dir" => EntryKind::Folder,
+                    _ => EntryKind::File,
+                };
+                let size = match kind {
+                    EntryKind::File => item.size,
+                    EntryKind::Folder | EntryKind::VirtualDocument => None,
+                };
+                let name = if !item.name.is_empty() {
+                    item.name
+                } else {
+                    item.path
+                        .strip_prefix("trash:")
+                        .unwrap_or(&item.path)
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&item.path)
+                        .to_owned()
+                };
+                let original_path = item
+                    .origin_path
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| self.to_logical_path(&p));
+                let deleted_at = item
+                    .deleted
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| item.modified.filter(|s| !s.is_empty()));
+                TrashEntry {
+                    id: item.path,
+                    name,
+                    original_path,
+                    kind,
+                    size,
+                    deleted_at,
+                }
+            })
+            .collect();
+
+        Ok(TrashPage {
+            entries,
+            next_cursor,
+        })
+    }
+
+    async fn restore_trash(&self, trash_id: &str) -> Result<Entry, StorageError> {
+        let trimmed = validate_trash_id(trash_id)?;
+        let mut url = self.endpoint_url("/trash/resources/restore")?;
+        url.query_pairs_mut().append_pair("path", trimmed);
+        let resp = self.send_api(Method::PUT, url).await?;
+
+        if resp.status() == StatusCode::ACCEPTED {
+            self.maybe_poll_accepted(resp).await?;
+            return Ok(self.fallback_restored_entry(trimmed));
+        }
+
+        if let Ok(link) = resp.json::<YandexLink>().await
+            && let Some(raw_path) = extract_path_from_href(&link.href)
+        {
+            let remote = raw_path.strip_prefix("disk:").unwrap_or(&raw_path);
+            let res = self.fetch_resource(remote, 0, None).await?;
+            return Ok(self.resource_to_entry(res));
+        }
+
+        Ok(self.fallback_restored_entry(trimmed))
+    }
+
+    async fn purge_trash(&self, trash_id: &str) -> Result<(), StorageError> {
+        let trimmed = validate_trash_id(trash_id)?;
+        let mut url = self.endpoint_url("/trash/resources")?;
+        url.query_pairs_mut().append_pair("path", trimmed);
+        let resp = self.send_api(Method::DELETE, url).await?;
+        self.maybe_poll_accepted(resp).await
+    }
+}
+
+impl YandexDiskProvider {
+    fn fallback_restored_entry(&self, trash_id: &str) -> Entry {
+        let stripped = trash_id.strip_prefix("trash:").unwrap_or(trash_id);
+        let logical = self.to_logical_path(stripped);
+        let name = logical
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trash_id)
+            .to_owned();
+        Entry {
+            name,
+            id: None,
+            path: Some(logical),
+            kind: EntryKind::File,
+            size: None,
+            created_at: None,
+            modified_at: None,
+            mime_type: None,
+            hashes: FileHashes::default(),
+            export_formats: Vec::new(),
+            parent_ids: Vec::new(),
+        }
+    }
+}
+
+fn validate_trash_id(raw: &str) -> Result<&str, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(StorageError::InvalidInput("invalid trash_id".into()));
+    }
+    let inner = trimmed
+        .strip_prefix("trash:")
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+    if inner.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "trash_id must identify a specific item, not the trash root".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn extract_path_from_href(href: &str) -> Option<String> {
+    let url = Url::parse(href).ok()?;
+    url.query_pairs()
+        .find(|(k, _)| k == "path")
+        .map(|(_, v)| v.into_owned())
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn normalize_root_path(raw: Option<&str>) -> Result<Option<String>, StorageError> {
@@ -825,6 +1004,10 @@ struct YandexResource {
     created: Option<String>,
     #[serde(default)]
     modified: Option<String>,
+    #[serde(default)]
+    deleted: Option<String>,
+    #[serde(default)]
+    origin_path: Option<String>,
     #[serde(default)]
     mime_type: Option<String>,
     #[serde(default)]

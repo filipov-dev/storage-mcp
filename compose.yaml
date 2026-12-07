@@ -1,0 +1,33 @@
+# Example Compose stack for storage-mcp in HTTP mode (docs/http.md).
+#
+#   docker compose up --build -d
+#   curl http://127.0.0.1:8770/health
+#
+# Required beside this file:
+#   http.toml                  — copy http.example.toml and replace sha256 with your client token hash
+#   policy.json                — exported tree access policy (from `storage-mcp ui` -> 2 Access -> e)
+#   secrets/credentials.toml   — container credentials secret, owned by uid 10001, mode 0600 or 0400:
+#                                  sudo chown 10001 secrets/credentials.toml
+#                                  chmod 600 secrets/credentials.toml
+services:
+  storage-mcp:
+    build: .
+    image: storage-mcp:local
+    ports:
+      # Bind loopback only on host; place TLS reverse proxy in front for remote access.
+      - "127.0.0.1:8770:8770"
+    volumes:
+      - ./http.toml:/etc/storage-mcp/http.toml:ro
+      - ./policy.json:/etc/storage-mcp/policy.json:ro
+    secrets:
+      - storage-credentials
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+secrets:
+  storage-credentials:
+    file: ./secrets/credentials.toml

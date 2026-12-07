@@ -1,11 +1,17 @@
 //! Tree-based and full-disk access policy with monotonic widening checks.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
-use storage_api::{normalize_path, split_parent};
+use storage_api::{Entry, normalize_path, path_ancestors, split_parent};
+
+/// Maximum length of a single deny-mask pattern in bytes.
+pub const MAX_DENY_PATTERN_LEN: usize = 256;
+
+/// Maximum serialized policy JSON size accepted by [`Policy::from_export_json`] (1 MiB).
+pub const MAX_EXPORT_JSON_BYTES: usize = 1024 * 1024;
 
 /// Ordered access levels for storage nodes.
 ///
@@ -254,6 +260,9 @@ pub struct Policy {
     pub mode: PolicyMode,
     #[serde(default)]
     pub rules: Vec<NodeRule>,
+    /// Case-insensitive glob masks (supporting `*` and `?`) that strictly override all grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_patterns: Vec<String>,
 }
 
 impl Default for Policy {
@@ -262,6 +271,7 @@ impl Default for Policy {
             version: Self::CURRENT_VERSION,
             mode: PolicyMode::Tree,
             rules: Vec::new(),
+            deny_patterns: Vec::new(),
         }
     }
 }
@@ -276,6 +286,7 @@ impl Policy {
             version: Self::CURRENT_VERSION,
             mode: PolicyMode::AllDisk { level, share },
             rules: Vec::new(),
+            deny_patterns: Vec::new(),
         }
     }
 
@@ -285,6 +296,7 @@ impl Policy {
             version: Self::CURRENT_VERSION,
             mode: PolicyMode::Tree,
             rules,
+            deny_patterns: Vec::new(),
         }
     }
 
@@ -293,32 +305,101 @@ impl Policy {
         self.rules.iter().any(|r| matches!(r.key, NodeKey::Id(_)))
     }
 
+    /// Return `true` if `name` or `full_path` matches any configured deny-mask pattern.
+    pub fn is_denied_by_pattern(&self, name: &str, full_path: Option<&str>) -> bool {
+        self.deny_patterns
+            .iter()
+            .any(|pattern| matches_deny_pattern(pattern, name, full_path))
+    }
+
+    /// Validate and append a deny-mask pattern, deduplicating exact entries.
+    pub fn add_deny_pattern(&mut self, pattern: impl Into<String>) -> Result<(), String> {
+        let validated = validate_deny_pattern(&pattern.into())?;
+        if !self.deny_patterns.iter().any(|p| p == &validated) {
+            self.deny_patterns.push(validated);
+        }
+        Ok(())
+    }
+
+    /// Remove an exact deny-mask pattern. Returns `true` if a pattern was removed.
+    pub fn remove_deny_pattern(&mut self, pattern: &str) -> bool {
+        let target = pattern.trim();
+        let before = self.deny_patterns.len();
+        self.deny_patterns.retain(|p| p != target);
+        self.deny_patterns.len() < before
+    }
+
     /// Compute the effective grant for a normalized (or raw) path.
     ///
-    /// In [`PolicyMode::AllDisk`], returns the global grant.
+    /// Deny-mask patterns strictly override all grants (including [`PolicyMode::AllDisk`]).
+    /// In [`PolicyMode::AllDisk`], returns the global grant unless denied by a pattern.
     /// In [`PolicyMode::Tree`], returns the grant of the deepest matching [`NodeKey::Path`]
     /// ancestor rule, or [`NodeGrant::NONE`] if none matches.
     pub fn effective_for_path(&self, path: &str) -> NodeGrant {
+        let Ok(norm_path) = normalize_path(path) else {
+            return NodeGrant::NONE;
+        };
+        let name = path_basename(&norm_path);
+        if self.is_denied_by_pattern(name, Some(&norm_path)) {
+            return NodeGrant::NONE;
+        }
         match self.mode {
             PolicyMode::AllDisk { level, share } => NodeGrant { level, share },
-            PolicyMode::Tree => {
-                let Ok(norm_path) = normalize_path(path) else {
-                    return NodeGrant::NONE;
-                };
-                self.deepest_path_match(&norm_path)
-                    .map(|(_, grant)| grant)
-                    .unwrap_or(NodeGrant::NONE)
-            }
+            PolicyMode::Tree => self
+                .deepest_path_match(&norm_path)
+                .map(|(_, grant)| grant)
+                .unwrap_or(NodeGrant::NONE),
         }
+    }
+
+    /// Alias for [`Self::effective_for_path`].
+    pub fn effective_grant_for_path(&self, path: &str) -> NodeGrant {
+        self.effective_for_path(path)
+    }
+
+    /// Compute the effective grant for a storage [`Entry`], enforcing deny patterns first.
+    pub fn effective_grant_for_entry(&self, entry: &Entry) -> NodeGrant {
+        if self.is_denied_by_pattern(&entry.name, entry.path.as_deref()) {
+            return NodeGrant::NONE;
+        }
+        let mut chain: Vec<&str> = entry.parent_ids.iter().map(String::as_str).collect();
+        if let Some(id) = entry.id.as_deref() {
+            chain.push(id);
+        }
+        self.effective_for_ancestry(entry.path.as_deref(), &chain)
+    }
+
+    /// Compute the effective grant using entry name, optional path and ID ancestry chain.
+    ///
+    /// Enforces [`Self::deny_patterns`] before evaluating mode/tree rules.
+    pub fn effective_for_entry_ancestry(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        id_chain: &[&str],
+    ) -> NodeGrant {
+        if self.is_denied_by_pattern(name, path) {
+            return NodeGrant::NONE;
+        }
+        self.effective_for_ancestry(path, id_chain)
     }
 
     /// Compute the effective grant using both an optional path and an ID ancestry chain
     /// ordered from root to node (`[root_id, ..., parent_id, node_id]`).
     ///
+    /// Deny-mask patterns strictly override all grants (including [`PolicyMode::AllDisk`]).
     /// Supports both ID-based rules (Google Drive / OneDrive) and path-based rules.
     /// The rule closest to the target node wins; on exact ties at the same distance from
     /// the target, the more restrictive grant wins (fail-closed).
     pub fn effective_for_ancestry(&self, path: Option<&str>, id_chain: &[&str]) -> NodeGrant {
+        if let Some(p) = path {
+            let norm_opt = normalize_path(p).ok();
+            let check_path = norm_opt.as_deref().unwrap_or(p);
+            let name = path_basename(check_path);
+            if self.is_denied_by_pattern(name, Some(check_path)) {
+                return NodeGrant::NONE;
+            }
+        }
         match self.mode {
             PolicyMode::AllDisk { level, share } => NodeGrant { level, share },
             PolicyMode::Tree => {
@@ -346,6 +427,42 @@ impl Policy {
                 }
             }
         }
+    }
+
+    /// Mathematically conservative widening check (delegates to [`widens`]).
+    pub fn widens(previous: &Self, next: &Self) -> bool {
+        widens(previous, next)
+    }
+
+    /// Serialize the policy to pretty-printed JSON suitable for export/backup.
+    pub fn to_export_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Parse and validate a policy exported by [`Self::to_export_json`].
+    ///
+    /// Rejects inputs larger than [`MAX_EXPORT_JSON_BYTES`] (1 MiB), unsupported schema versions,
+    /// invalid/duplicate rule keys, and invalid deny patterns.
+    pub fn from_export_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_EXPORT_JSON_BYTES {
+            return Err(format!(
+                "policy JSON exceeds maximum allowed size of {MAX_EXPORT_JSON_BYTES} bytes"
+            ));
+        }
+        let policy: Self =
+            serde_json::from_str(raw).map_err(|err| format!("invalid policy JSON: {err}"))?;
+        if policy.version != Self::CURRENT_VERSION {
+            return Err(format!(
+                "unsupported policy version {} (expected {})",
+                policy.version,
+                Self::CURRENT_VERSION
+            ));
+        }
+        let issues = policy.validate();
+        if !issues.is_empty() {
+            return Err(issues.join("; "));
+        }
+        Ok(policy)
     }
 
     /// Return `true` if `path` is a transit folder: its own effective access is [`AccessLevel::None`],
@@ -391,6 +508,9 @@ impl Policy {
             if matches!(rule.key, NodeKey::Path(_))
                 && self.effective_for_path(&rule_path).level == AccessLevel::None
             {
+                continue;
+            }
+            if self.is_denied_by_pattern(path_basename(&rule_path), Some(&rule_path)) {
                 continue;
             }
             if let Some(child_name) = immediate_child_segment(&norm_path, &rule_path) {
@@ -488,6 +608,22 @@ impl Policy {
                 ));
             }
         }
+
+        let mut seen_patterns = HashSet::new();
+        for (idx, raw) in self.deny_patterns.iter().enumerate() {
+            match validate_deny_pattern(raw) {
+                Ok(pat) => {
+                    if !seen_patterns.insert(pat.clone()) {
+                        issues.push(format!(
+                            "deny_pattern #{idx}: duplicate deny pattern `{pat}`"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    issues.push(format!("deny_pattern #{idx}: {err}"));
+                }
+            }
+        }
         issues
     }
 
@@ -572,8 +708,17 @@ impl Policy {
 /// Mathematically conservative widening check between `previous` and `next` policies.
 ///
 /// Returns `true` if `next` might grant higher [`AccessLevel`] or `share` on any node compared
-/// to `previous`. Safe to use as an approval gate (`Approvable`).
+/// to `previous`, or if any existing deny-mask pattern in `previous.deny_patterns` was removed
+/// or modified. Safe to use as an approval gate (`Approvable`).
 pub fn widens(previous: &Policy, next: &Policy) -> bool {
+    if previous
+        .deny_patterns
+        .iter()
+        .any(|p| !next.deny_patterns.contains(p))
+    {
+        return true;
+    }
+
     match (previous.mode, next.mode) {
         (
             PolicyMode::AllDisk {
@@ -723,5 +868,235 @@ fn path_depth(norm: &str) -> usize {
         0
     } else {
         norm.bytes().filter(|&b| b == b'/').count()
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    if path == "/" {
+        ""
+    } else {
+        path.rsplit('/').next().unwrap_or("")
+    }
+}
+
+fn validate_deny_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("deny pattern is empty".to_owned());
+    }
+    if trimmed.len() > MAX_DENY_PATTERN_LEN {
+        return Err(format!(
+            "deny pattern exceeds maximum length of {MAX_DENY_PATTERN_LEN} bytes"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("deny pattern contains control characters".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Case-insensitive glob matching for deny-mask patterns supporting `*` (0+ chars) and `?`
+/// (single char) using a polynomial-time iterative matcher (no exponential backtracking).
+///
+/// - If `pattern` contains `/`, matches against `full_path` (normalized), its ancestor paths,
+///   and non-anchored path suffixes (for patterns without a leading `/`).
+/// - Otherwise, matches against the entry `name` (basename) AND every path component of
+///   `full_path` (so `.env`, `*.kdbx`, or `secrets` denies `/a/secrets/file.txt` as well as
+///   `/a/.env`).
+pub fn matches_deny_pattern(pattern: &str, name: &str, full_path: Option<&str>) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+
+    if pat.contains('/') {
+        let norm_pat = if pat.len() > 1 {
+            pat.trim_end_matches('/')
+        } else {
+            pat
+        };
+        if norm_pat.is_empty() {
+            return false;
+        }
+        let anchored = norm_pat.starts_with('/');
+        if let Some(fp) = full_path {
+            let norm = normalize_path(fp).unwrap_or_else(|_| fp.trim().to_owned());
+            let candidates = path_ancestors(&norm).unwrap_or_else(|_| vec![norm.clone()]);
+            for cand in candidates {
+                if cand == "/" && norm_pat != "/" {
+                    continue;
+                }
+                if glob_match_ci(norm_pat, &cand) {
+                    return true;
+                }
+                if !anchored {
+                    let stripped = cand.trim_start_matches('/');
+                    if glob_match_ci(norm_pat, stripped) {
+                        return true;
+                    }
+                    // Also check every `/` boundary suffix (e.g. `secrets/*.key` against
+                    // `/work/secrets/id.key`).
+                    let mut rest = stripped;
+                    while let Some((_, suffix)) = rest.split_once('/') {
+                        if glob_match_ci(norm_pat, suffix) {
+                            return true;
+                        }
+                        rest = suffix;
+                    }
+                }
+            }
+            return false;
+        }
+        return !name.is_empty() && name != "/" && glob_match_ci(norm_pat, name);
+    }
+
+    if !name.is_empty() && name != "/" && glob_match_ci(pat, name) {
+        return true;
+    }
+    if let Some(fp) = full_path {
+        let norm = normalize_path(fp).unwrap_or_else(|_| fp.trim().to_owned());
+        for component in norm.split('/').filter(|seg| !seg.is_empty()) {
+            if glob_match_ci(pat, component) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Iterative O(|pattern| * |text|) case-insensitive glob matcher supporting `*` and `?`.
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let s: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Produce concise, deterministic human-readable diff lines comparing `prev` and `next` policies.
+///
+/// Covers `mode` (`all_disk` vs `tree`) changes, added/changed/removed rules, and added/removed
+/// `deny_patterns`. Returns an empty vector when the policies have no semantic differences.
+pub fn policy_diff(prev: &Policy, next: &Policy) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    if prev.mode != next.mode {
+        lines.push(format!(
+            "mode: {} -> {}",
+            format_mode(prev.mode),
+            format_mode(next.mode)
+        ));
+    }
+
+    let prev_rules = canonical_rule_map(prev);
+    let next_rules = canonical_rule_map(next);
+
+    let mut all_keys = BTreeSet::new();
+    for key in prev_rules.keys().chain(next_rules.keys()) {
+        all_keys.insert(key.clone());
+    }
+    for key in all_keys {
+        match (prev_rules.get(&key), next_rules.get(&key)) {
+            (None, Some(new_grant)) => {
+                lines.push(format!(
+                    "+ rule {}: {}",
+                    format_key(&key),
+                    format_grant(*new_grant)
+                ));
+            }
+            (Some(old_grant), None) => {
+                lines.push(format!(
+                    "- rule {}: {}",
+                    format_key(&key),
+                    format_grant(*old_grant)
+                ));
+            }
+            (Some(old_grant), Some(new_grant)) if old_grant != new_grant => {
+                lines.push(format!(
+                    "~ rule {}: {} -> {}",
+                    format_key(&key),
+                    format_grant(*old_grant),
+                    format_grant(*new_grant)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let prev_pats: BTreeSet<&str> = prev.deny_patterns.iter().map(String::as_str).collect();
+    let next_pats: BTreeSet<&str> = next.deny_patterns.iter().map(String::as_str).collect();
+    for pat in next_pats.difference(&prev_pats) {
+        lines.push(format!("+ deny_pattern {pat}"));
+    }
+    for pat in prev_pats.difference(&next_pats) {
+        lines.push(format!("- deny_pattern {pat}"));
+    }
+
+    lines
+}
+
+fn canonical_rule_map(policy: &Policy) -> BTreeMap<NodeKey, NodeGrant> {
+    let mut map = BTreeMap::new();
+    for rule in &policy.rules {
+        let key = match &rule.key {
+            NodeKey::Path(raw) => {
+                NodeKey::Path(normalize_path(raw).unwrap_or_else(|_| raw.clone()))
+            }
+            NodeKey::Id(raw) => NodeKey::Id(raw.trim().to_owned()),
+        };
+        map.entry(key)
+            .and_modify(|g: &mut NodeGrant| *g = g.intersect(rule.grant))
+            .or_insert(rule.grant);
+    }
+    map
+}
+
+fn format_mode(mode: PolicyMode) -> String {
+    match mode {
+        PolicyMode::Tree => "tree".to_owned(),
+        PolicyMode::AllDisk { level, share } => {
+            if share {
+                format!("all_disk({level}+share)")
+            } else {
+                format!("all_disk({level})")
+            }
+        }
+    }
+}
+
+fn format_grant(grant: NodeGrant) -> String {
+    if grant.share {
+        format!("{}+share", grant.level)
+    } else {
+        grant.level.label().to_owned()
+    }
+}
+
+fn format_key(key: &NodeKey) -> String {
+    match key {
+        NodeKey::Path(p) => p.clone(),
+        NodeKey::Id(id) => format!("id:{id}"),
     }
 }

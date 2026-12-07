@@ -1,0 +1,36 @@
+# Example HTTP server configuration for compose.yaml / `storage-mcp serve --http-config`.
+#
+#   cp http.example.toml http.toml
+#
+# See docs/http.md for all fields. Must be readable by container uid 10001; contains no storage secrets.
+
+# Inside container bind all interfaces; compose.yaml publishes loopback 127.0.0.1 only.
+listen = "0.0.0.0:8770"
+# Container/service name for internal callers; add your TLS reverse proxy Host if forwarded.
+allowed_hosts = ["storage-mcp"]
+
+# Host deployment: use a configured profile from `~/.config/storage-mcp/profiles.toml` + OS keychain:
+# profile = "default"
+
+# Container deployment: mount a secret credentials file (mode 0600 or 0400) and a tree policy JSON file:
+credentials_file = "/run/secrets/storage-credentials"
+policy_file = "/etc/storage-mcp/policy.json"
+
+# Maximum access ceiling across client tokens (tree policy rules still apply on top):
+# read, write or destructive.
+access = "read"
+# allow_path = ["/data"]
+# allow_hash_on_meta = false
+# max_read_bytes = 524288
+# max_write_bytes = 524288
+# max_response_bytes = 1048576
+# max_hash_bytes = 67108864
+# log_level = "info"
+
+# One section per MCP client. Generate a 32+ char token and its SHA-256 hash:
+#   TOKEN=$(openssl rand -hex 32)
+#   printf %s "$TOKEN" | sha256sum
+[[tokens]]
+name = "reader"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# access = "write"

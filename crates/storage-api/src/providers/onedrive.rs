@@ -16,14 +16,15 @@ use crate::config::{ProviderKind, StorageAccountConfig};
 use crate::credentials::{CredentialStore, SecretString};
 use crate::error::StorageError;
 use crate::model::{
-    AddressingMode, Capabilities, Entry, EntryKind, FileHashes, ListPage, NodeRef, ReadContent,
-    ShareLink, StorageInfo, join_path, normalize_path, validate_entry_name,
+    AddressingMode, Capabilities, Entry, EntryKind, FileHashes, FileVersion, ListPage, NodeRef,
+    ReadContent, ShareLink, StorageInfo, StreamHashResult, join_path, normalize_path,
+    validate_entry_name,
 };
 use crate::oauth::OAuthTokenManager;
 use crate::provider::StorageProvider;
 use crate::redact::{redact_text, redact_url};
 use crate::tls::{
-    DEFAULT_REQUEST_TIMEOUT, build_http_client, read_response_limited,
+    DEFAULT_REQUEST_TIMEOUT, build_http_client, hash_response_limited, read_response_limited,
     validate_endpoint_url_for_client,
 };
 
@@ -452,6 +453,51 @@ impl OneDriveProvider {
         Ok(map_drive_item(item))
     }
 
+    /// Fetch a Graph API content endpoint, following 3xx redirects to pre-authenticated
+    /// download URLs without forwarding the `Authorization` header.
+    async fn fetch_content_response(&self, url: &str) -> Result<Response, StorageError> {
+        let resp = self
+            .send_authed(|client, tok| {
+                client
+                    .get(url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+
+        if resp.status().is_redirection() {
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    StorageError::Provider(
+                        "OneDrive content redirect response missing Location header".into(),
+                    )
+                })?
+                .to_owned();
+            validate_endpoint_url_for_client(&location, self.allow_http)?;
+
+            // Follow redirect to pre-authenticated download URL WITHOUT Authorization header.
+            let dl_resp = self.http.get(&location).send().await.map_err(|err| {
+                StorageError::Transport(format!(
+                    "OneDrive download from {} failed: {}",
+                    redact_url(&location),
+                    redact_text(&err.to_string(), &[])
+                ))
+            })?;
+            if !dl_resp.status().is_success() {
+                let code = dl_resp.status().as_u16();
+                return Err(StorageError::Provider(format!(
+                    "OneDrive download from {} returned HTTP {code}",
+                    redact_url(&location)
+                )));
+            }
+            return Ok(dl_resp);
+        }
+
+        self.ensure_success(resp).await
+    }
+
     async fn poll_copy_monitor(&self, monitor_url: &str) -> Result<Entry, StorageError> {
         validate_endpoint_url_for_client(monitor_url, self.allow_http)?;
 
@@ -603,57 +649,7 @@ impl StorageProvider for OneDriveProvider {
         _export_mime: Option<&str>,
     ) -> Result<ReadContent, StorageError> {
         let url = format!("{}/content", self.item_url(target)?);
-        let resp = self
-            .send_authed(|client, tok| {
-                client
-                    .get(&url)
-                    .header(AUTHORIZATION, format!("Bearer {tok}"))
-            })
-            .await?;
-
-        let status = resp.status();
-        if status.is_redirection() {
-            let location = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    StorageError::Provider(
-                        "OneDrive content redirect response missing Location header".into(),
-                    )
-                })?
-                .to_owned();
-            validate_endpoint_url_for_client(&location, self.allow_http)?;
-
-            // Follow redirect to pre-authenticated download URL WITHOUT Authorization header.
-            let dl_resp = self.http.get(&location).send().await.map_err(|err| {
-                StorageError::Transport(format!(
-                    "OneDrive download from {} failed: {}",
-                    redact_url(&location),
-                    redact_text(&err.to_string(), &[])
-                ))
-            })?;
-            if !dl_resp.status().is_success() {
-                let code = dl_resp.status().as_u16();
-                return Err(StorageError::Provider(format!(
-                    "OneDrive download from {} returned HTTP {code}",
-                    redact_url(&location)
-                )));
-            }
-            let mime_type = dl_resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(ToOwned::to_owned);
-            let bytes = read_response_limited(dl_resp, max_bytes).await?;
-            return Ok(ReadContent {
-                bytes,
-                mime_type,
-                exported_as: None,
-            });
-        }
-
-        let resp = self.ensure_success(resp).await?;
+        let resp = self.fetch_content_response(&url).await?;
         let mime_type = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -665,6 +661,16 @@ impl StorageProvider for OneDriveProvider {
             mime_type,
             exported_as: None,
         })
+    }
+
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let url = format!("{}/content", self.item_url(target)?);
+        let resp = self.fetch_content_response(&url).await?;
+        hash_response_limited(resp, max_bytes).await
     }
 
     async fn create_folder(&self, parent: &NodeRef, name: &str) -> Result<Entry, StorageError> {
@@ -957,11 +963,117 @@ impl StorageProvider for OneDriveProvider {
         }
         Ok(())
     }
+
+    async fn search(
+        &self,
+        root: &NodeRef,
+        query: &str,
+        max_results: usize,
+        _max_depth: usize,
+    ) -> Result<Vec<Entry>, StorageError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidInput("search query is empty".into()));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(StorageError::InvalidInput(
+                "search query contains control characters".into(),
+            ));
+        }
+        let top = max_results.clamp(1, 500);
+        let escaped = trimmed.replace('\'', "''");
+        let encoded = encode_segment(&escaped);
+        let base = self.item_url(root)?;
+        let url = format!("{base}/search(q='{encoded}')?$top={top}");
+
+        let resp = self
+            .send_authed(|client, tok| {
+                client
+                    .get(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        let resp = self.ensure_success(resp).await?;
+        let page: ChildrenResponse = resp
+            .json()
+            .await
+            .map_err(|err| StorageError::Provider(format!("invalid search JSON: {err}")))?;
+
+        let mut entries: Vec<Entry> = page.value.into_iter().map(map_drive_item).collect();
+        entries.truncate(top);
+        Ok(entries)
+    }
+
+    async fn list_versions(
+        &self,
+        target: &NodeRef,
+        limit: usize,
+    ) -> Result<Vec<FileVersion>, StorageError> {
+        let top = limit.clamp(1, 1000);
+        let url = format!("{}/versions?$top={top}", self.item_url(target)?);
+        let resp = self
+            .send_authed(|client, tok| {
+                client
+                    .get(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+            })
+            .await?;
+        let resp = self.ensure_success(resp).await?;
+        let parsed: VersionsResponse = resp
+            .json()
+            .await
+            .map_err(|err| StorageError::Provider(format!("invalid versions JSON: {err}")))?;
+
+        let mut versions: Vec<FileVersion> = parsed
+            .value
+            .into_iter()
+            .filter_map(|v| {
+                let version_id = v.id.filter(|s| !s.trim().is_empty())?;
+                Some(FileVersion {
+                    version_id,
+                    modified_at: v.last_modified_date_time.filter(|s| !s.trim().is_empty()),
+                    size: v.size,
+                    is_latest: false,
+                    hashes: FileHashes::default(),
+                })
+            })
+            .collect();
+        versions.truncate(top);
+        if let Some(first) = versions.first_mut() {
+            first.is_latest = true;
+        }
+        Ok(versions)
+    }
+
+    async fn read_version(
+        &self,
+        target: &NodeRef,
+        version_id: &str,
+        max_bytes: u64,
+    ) -> Result<ReadContent, StorageError> {
+        let valid_vid = validate_item_id(version_id)?;
+        let encoded_vid = encode_segment(valid_vid);
+        let url = format!("{}/versions/{encoded_vid}/content", self.item_url(target)?);
+        let resp = self.fetch_content_response(&url).await?;
+        let mime_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = read_response_limited(resp, max_bytes).await?;
+        Ok(ReadContent {
+            bytes,
+            mime_type,
+            exported_as: None,
+        })
+    }
 }
 
 fn validate_item_id(raw: &str) -> Result<&str, StorageError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains('?')
@@ -969,7 +1081,7 @@ fn validate_item_id(raw: &str) -> Result<&str, StorageError> {
         || trimmed.chars().any(char::is_control)
     {
         return Err(StorageError::InvalidInput(
-            "invalid OneDrive item or permission id".into(),
+            "invalid OneDrive item, permission or version id".into(),
         ));
     }
     Ok(trimmed)
@@ -1226,4 +1338,18 @@ struct SharingLink {
     scope: Option<String>,
     #[serde(rename = "type")]
     link_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VersionsResponse {
+    #[serde(default)]
+    value: Vec<DriveItemVersion>,
+}
+
+#[derive(Deserialize)]
+struct DriveItemVersion {
+    id: Option<String>,
+    #[serde(rename = "lastModifiedDateTime")]
+    last_modified_date_time: Option<String>,
+    size: Option<u64>,
 }

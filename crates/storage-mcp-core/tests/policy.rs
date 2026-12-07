@@ -1,6 +1,7 @@
+use storage_api::{Entry, EntryKind, FileHashes};
 use storage_mcp_core::policy::{
-    AccessLevel, MemoryPolicySource, NodeGrant, NodeKey, NodeRule, Policy, PolicyMode,
-    PolicySource, widens,
+    AccessLevel, MAX_DENY_PATTERN_LEN, MAX_EXPORT_JSON_BYTES, MemoryPolicySource, NodeGrant,
+    NodeKey, NodeRule, Policy, PolicyMode, PolicySource, matches_deny_pattern, policy_diff, widens,
 };
 
 #[test]
@@ -314,6 +315,7 @@ fn validate_catches_invalid_policies() {
                 grant: NodeGrant::new(AccessLevel::Read, false),
             },
         ],
+        deny_patterns: vec!["".into(), "*.env".into(), "*.env".into()],
     };
 
     let issues = bad.validate();
@@ -323,6 +325,8 @@ fn validate_catches_invalid_policies() {
     assert!(issues.iter().any(|i| i.contains("invalid path")));
     assert!(issues.iter().any(|i| i.contains("invalid node id")));
     assert!(issues.iter().any(|i| i.contains("invalid display_path")));
+    assert!(issues.iter().any(|i| i.contains("deny pattern is empty")));
+    assert!(issues.iter().any(|i| i.contains("duplicate deny pattern")));
 
     bad.version = 1;
     bad.mode = PolicyMode::Tree;
@@ -330,6 +334,7 @@ fn validate_catches_invalid_policies() {
         "/Work",
         NodeGrant::new(AccessLevel::Read, true),
     )];
+    bad.deny_patterns = vec!["*.kdbx".into()];
     assert!(bad.validate().is_empty());
 }
 
@@ -344,6 +349,7 @@ fn policy_serde_roundtrip_and_memory_source() {
         ),
     ]);
     let json = serde_json::to_string_pretty(&p).unwrap();
+    assert!(!json.contains("deny_patterns"));
     let parsed: Policy = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, p);
 
@@ -351,4 +357,214 @@ fn policy_serde_roundtrip_and_memory_source() {
     assert_eq!(source.load_policy(), Policy::default());
     source.set_policy(p.clone());
     assert_eq!(source.load_policy(), p);
+}
+
+#[test]
+fn deny_patterns_match_globs_components_paths_and_override_all_grants() {
+    assert!(matches_deny_pattern(".env", ".env", Some("/Work/.env")));
+    assert!(matches_deny_pattern(
+        ".env",
+        "FILE.TXT",
+        Some("/a/.ENV/file.txt")
+    ));
+    assert!(matches_deny_pattern(
+        "*.kdbx",
+        "Vault.KDBX",
+        Some("/Personal/Vault.KDBX")
+    ));
+    assert!(matches_deny_pattern(
+        "secret?",
+        "secrets",
+        Some("/a/secrets/notes.txt")
+    ));
+    assert!(!matches_deny_pattern(
+        "secret?",
+        "secret",
+        Some("/a/secret/notes.txt")
+    ));
+    assert!(matches_deny_pattern(
+        "secrets",
+        "file.txt",
+        Some("/a/secrets/file.txt")
+    ));
+
+    // Path patterns containing `/`
+    assert!(matches_deny_pattern(
+        "/Work/Private",
+        "a.txt",
+        Some("/Work/Private/a.txt")
+    ));
+    assert!(!matches_deny_pattern(
+        "/Work/Private",
+        "a.txt",
+        Some("/Other/Work/Private/a.txt")
+    ));
+    assert!(matches_deny_pattern(
+        "secrets/*.key",
+        "id.key",
+        Some("/Work/secrets/id.key")
+    ));
+    assert!(matches_deny_pattern(
+        "a/b",
+        "file.txt",
+        Some("/root/a/b/file.txt")
+    ));
+
+    // Pathological glob completes instantaneously without exponential backtracking.
+    let pat = format!("{}b", "*a".repeat(25));
+    let txt = "a".repeat(100);
+    assert!(!matches_deny_pattern(&pat, &txt, None));
+
+    // Deny patterns strictly override AllDisk and explicit Tree rules.
+    let mut all_disk = Policy::all_disk(AccessLevel::Delete, true);
+    all_disk.add_deny_pattern(".env").unwrap();
+    all_disk.add_deny_pattern("*.kdbx").unwrap();
+    all_disk.add_deny_pattern("secrets").unwrap();
+    // Deduplication
+    all_disk.add_deny_pattern(".env").unwrap();
+    assert_eq!(all_disk.deny_patterns.len(), 3);
+
+    assert_eq!(
+        all_disk.effective_grant_for_path("/Work/.env"),
+        NodeGrant::NONE
+    );
+    assert_eq!(
+        all_disk.effective_grant_for_path("/Work/vault.KDBX"),
+        NodeGrant::NONE
+    );
+    assert_eq!(
+        all_disk.effective_grant_for_path("/Work/secrets/notes.txt"),
+        NodeGrant::NONE
+    );
+    assert_eq!(
+        all_disk.effective_grant_for_path("/Work/public.txt"),
+        NodeGrant::new(AccessLevel::Delete, true)
+    );
+
+    let mut tree = Policy::tree(vec![
+        NodeRule::path("/Work", NodeGrant::new(AccessLevel::Delete, true)),
+        NodeRule::path("/Work/.env", NodeGrant::new(AccessLevel::Delete, true)),
+        NodeRule::id("id-secret", None, NodeGrant::new(AccessLevel::Read, false)),
+    ]);
+    tree.add_deny_pattern(".env").unwrap();
+    tree.add_deny_pattern("*.pem").unwrap();
+
+    assert_eq!(tree.effective_for_path("/Work/.env"), NodeGrant::NONE);
+    let pem_entry = Entry {
+        name: "key.pem".into(),
+        id: Some("id-secret".into()),
+        path: None,
+        kind: EntryKind::File,
+        size: Some(128),
+        created_at: None,
+        modified_at: None,
+        mime_type: None,
+        hashes: FileHashes::default(),
+        export_formats: Vec::new(),
+        parent_ids: Vec::new(),
+    };
+    assert_eq!(tree.effective_grant_for_entry(&pem_entry), NodeGrant::NONE);
+
+    // Pattern validation
+    assert!(tree.add_deny_pattern("   ").is_err());
+    assert!(tree.add_deny_pattern("bad\npat").is_err());
+    assert!(
+        tree.add_deny_pattern("a".repeat(MAX_DENY_PATTERN_LEN + 1))
+            .is_err()
+    );
+    assert!(tree.remove_deny_pattern("*.pem"));
+    assert!(!tree.remove_deny_pattern("*.pem"));
+}
+
+#[test]
+fn widens_treats_deny_pattern_removal_or_change_as_widening() {
+    let mut base = Policy::tree(vec![NodeRule::path(
+        "/Work",
+        NodeGrant::new(AccessLevel::Read, false),
+    )]);
+    let mut narrowed = base.clone();
+    narrowed.add_deny_pattern(".env").unwrap();
+
+    // Adding a deny pattern narrows -> does NOT widen.
+    assert!(!Policy::widens(&base, &narrowed));
+    // Removing a deny pattern widens -> requires approval!
+    assert!(Policy::widens(&narrowed, &base));
+
+    // Modifying an existing deny pattern widens!
+    let mut modified = narrowed.clone();
+    modified.remove_deny_pattern(".env");
+    modified.add_deny_pattern(".env.local").unwrap();
+    assert!(widens(&narrowed, &modified));
+
+    // Keeping all existing patterns and adding another does NOT widen.
+    let mut even_narrower = narrowed.clone();
+    even_narrower.add_deny_pattern("*.kdbx").unwrap();
+    assert!(!widens(&narrowed, &even_narrower));
+
+    // Even in AllDisk mode, removing a deny pattern widens.
+    base = Policy::all_disk(AccessLevel::Read, false);
+    let mut all_with_deny = base.clone();
+    all_with_deny.add_deny_pattern("secrets").unwrap();
+    assert!(!widens(&base, &all_with_deny));
+    assert!(widens(&all_with_deny, &base));
+}
+
+#[test]
+fn policy_diff_and_export_import_roundtrip() {
+    let mut prev = Policy::tree(vec![
+        NodeRule::path("/Work", NodeGrant::new(AccessLevel::Read, false)),
+        NodeRule::path("/Old", NodeGrant::new(AccessLevel::List, false)),
+    ]);
+    prev.add_deny_pattern(".env").unwrap();
+
+    let mut next = Policy::tree(vec![
+        NodeRule::path("/Work", NodeGrant::new(AccessLevel::Write, true)),
+        NodeRule::path("/New", NodeGrant::new(AccessLevel::Meta, false)),
+    ]);
+    next.add_deny_pattern("*.kdbx").unwrap();
+
+    assert!(policy_diff(&prev, &prev).is_empty());
+
+    let diff = policy_diff(&prev, &next);
+    assert!(
+        diff.iter()
+            .any(|l| l.contains("~ rule /Work: read -> write+share"))
+    );
+    assert!(diff.iter().any(|l| l.contains("- rule /Old: list")));
+    assert!(diff.iter().any(|l| l.contains("+ rule /New: meta")));
+    assert!(diff.iter().any(|l| l.contains("+ deny_pattern *.kdbx")));
+    assert!(diff.iter().any(|l| l.contains("- deny_pattern .env")));
+
+    let all_disk = Policy::all_disk(AccessLevel::Read, true);
+    let mode_diff = policy_diff(&prev, &all_disk);
+    assert!(
+        mode_diff
+            .iter()
+            .any(|l| l.contains("mode: tree -> all_disk(read+share)"))
+    );
+
+    // Export / import roundtrip
+    let exported = next.to_export_json().unwrap();
+    let imported = Policy::from_export_json(&exported).unwrap();
+    assert_eq!(imported, next);
+
+    // Rejects wrong version, invalid rule, invalid deny pattern, and oversized JSON.
+    assert!(
+        Policy::from_export_json(r#"{"version": 2, "mode": {"type":"tree"}, "rules": []}"#)
+            .is_err()
+    );
+    assert!(
+        Policy::from_export_json(
+            r#"{"version": 1, "mode": {"type":"tree"}, "rules": [{"key":{"path":"/a/../b"},"grant":{"level":"read"}}]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        Policy::from_export_json(
+            r#"{"version": 1, "mode": {"type":"tree"}, "rules": [], "deny_patterns": [""]}"#
+        )
+        .is_err()
+    );
+    let huge = " ".repeat(MAX_EXPORT_JSON_BYTES + 1);
+    assert!(Policy::from_export_json(&huge).is_err());
 }

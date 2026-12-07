@@ -5,12 +5,14 @@ use std::fmt;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::{TimeDelta, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, LOCATION, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode};
+use serde::Deserialize;
 use url::Url;
 
 use crate::config::{MAIL_RU_WEBDAV_URL, ProviderKind, StorageAccountConfig, WebDavAuthMethod};
@@ -18,12 +20,13 @@ use crate::credentials::{CredentialStore, SecretKind, SecretString};
 use crate::error::StorageError;
 use crate::model::{
     AddressingMode, Capabilities, Entry, EntryKind, FileHashes, ListPage, NodeRef, ReadContent,
-    ShareLink, StorageInfo, join_path, normalize_path, split_parent, validate_entry_name,
+    ShareLink, StorageInfo, StreamHashResult, join_path, normalize_path, split_parent,
+    validate_entry_name,
 };
 use crate::provider::StorageProvider;
 use crate::redact::redact_text;
 use crate::tls::{
-    DEFAULT_REQUEST_TIMEOUT, build_http_client, read_response_limited,
+    DEFAULT_REQUEST_TIMEOUT, build_http_client, hash_response_limited, read_response_limited,
     validate_endpoint_url_for_client, validate_https_url,
 };
 
@@ -50,7 +53,7 @@ const PROPFIND_QUOTA_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </d:propfind>"#;
 
 const PROPFIND_METADATA_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:">
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
   <d:prop>
     <d:displayname/>
     <d:resourcetype/>
@@ -59,6 +62,7 @@ const PROPFIND_METADATA_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     <d:creationdate/>
     <d:getcontenttype/>
     <d:getetag/>
+    <oc:checksums/>
   </d:prop>
 </d:propfind>"#;
 
@@ -122,6 +126,7 @@ pub struct WebDavProvider {
     auth: WebDavCredentials,
     kind: ProviderKind,
     allow_http: bool,
+    nextcloud_ocs: bool,
 }
 
 impl fmt::Debug for WebDavProvider {
@@ -132,6 +137,7 @@ impl fmt::Debug for WebDavProvider {
             .field("auth", &self.auth)
             .field("kind", &self.kind)
             .field("allow_http", &self.allow_http)
+            .field("nextcloud_ocs", &self.nextcloud_ocs)
             .finish()
     }
 }
@@ -223,6 +229,7 @@ impl WebDavProvider {
             auth,
             kind: account.provider,
             allow_http: false,
+            nextcloud_ocs: account.webdav_nextcloud_ocs.unwrap_or(false),
         })
     }
 
@@ -246,12 +253,117 @@ impl WebDavProvider {
             auth,
             kind,
             allow_http: true,
+            nextcloud_ocs: false,
         })
+    }
+
+    /// Enable or disable Nextcloud / ownCloud OCS Share API extensions.
+    pub fn with_nextcloud_ocs(mut self, enabled: bool) -> Self {
+        self.nextcloud_ocs = enabled;
+        self
     }
 
     fn redact(&self, text: &str) -> String {
         let secrets = self.auth.secret_values();
         redact_text(text, &secrets)
+    }
+
+    fn redact_error(&self, err: StorageError) -> StorageError {
+        match err {
+            StorageError::Transport(msg) => StorageError::Transport(self.redact(&msg)),
+            other => other,
+        }
+    }
+
+    /// Derive the Nextcloud / ownCloud OCS Share API v1 endpoint URL from `base_url`.
+    ///
+    /// Preserves any sub-path prefix before `/remote.php/` (e.g. `https://host/nextcloud/remote.php/dav/files/user`
+    /// maps to `https://host/nextcloud/ocs/v2.php/apps/files_sharing/api/v1/shares`).
+    fn ocs_shares_url(&self) -> Url {
+        let base_path = self.base_url.path();
+        let prefix = if let Some(idx) = base_path.find("/remote.php/") {
+            base_path[..idx].trim_end_matches('/')
+        } else if let Some(p) = base_path.strip_suffix("/remote.php") {
+            p.trim_end_matches('/')
+        } else {
+            ""
+        };
+        let mut url = self.base_url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        url.set_path(&format!(
+            "{prefix}/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        ));
+        url
+    }
+
+    fn check_ocs_meta(
+        &self,
+        meta: Option<&OcsMeta>,
+        operation: &str,
+        path: &str,
+    ) -> Result<(), StorageError> {
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+        let status_code = meta.statuscode.unwrap_or(200);
+        let failed = status_code >= 400
+            || meta
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("failure"));
+        if failed {
+            let msg = meta.message.as_deref().unwrap_or("");
+            let http_status =
+                StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(self.map_http_error(http_status, msg, operation, path, None));
+        }
+        Ok(())
+    }
+
+    async fn delete_ocs_share(&self, share_id: &str, path: &str) -> Result<(), StorageError> {
+        let trimmed = share_id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(StorageError::InvalidInput("invalid share_id".into()));
+        }
+
+        let mut url = self.ocs_shares_url();
+        let encoded_id = utf8_percent_encode(trimmed, PATH_SEGMENT_ENCODE_SET);
+        let new_path = format!("{}/{encoded_id}", url.path().trim_end_matches('/'));
+        url.set_path(&new_path);
+        url.query_pairs_mut().append_pair("format", "json");
+
+        let resp = self
+            .client
+            .delete(url)
+            .header(AUTHORIZATION, self.auth.authorization_header())
+            .header("OCS-APIRequest", "true")
+            .send()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        let status = resp.status();
+        let retry_after = parse_retry_after(&resp);
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        if !status.is_success() {
+            return Err(self.map_http_error(status, &body, "OCS DELETE share", path, retry_after));
+        }
+
+        if !body.trim().is_empty()
+            && let Ok(env) = serde_json::from_str::<OcsEnvelope>(&body)
+        {
+            self.check_ocs_meta(env.ocs.meta.as_ref(), "OCS DELETE share", path)?;
+        }
+
+        Ok(())
     }
 
     fn extract_path(&self, target: &NodeRef) -> Result<String, StorageError> {
@@ -485,6 +597,9 @@ impl WebDavProvider {
             modified_at: dav.props.last_modified.clone(),
             mime_type,
             hashes: FileHashes {
+                md5: dav.props.md5.clone(),
+                sha1: dav.props.sha1.clone(),
+                sha256: dav.props.sha256.clone(),
                 etag: dav.props.etag.clone(),
                 ..FileHashes::default()
             },
@@ -650,7 +765,7 @@ impl StorageProvider for WebDavProvider {
         Capabilities {
             addressing: AddressingMode::PathBased,
             native_hashes: vec!["etag".into()],
-            supports_share: false,
+            supports_share: self.nextcloud_ocs,
             share_is_presigned: false,
             supports_virtual_docs: false,
             folder_size_is_native: false,
@@ -767,13 +882,33 @@ impl StorageProvider for WebDavProvider {
             .map(|s| s.split(';').next().unwrap_or(s).trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let bytes = read_response_limited(resp, max_bytes).await?;
+        let bytes = read_response_limited(resp, max_bytes)
+            .await
+            .map_err(|err| self.redact_error(err))?;
 
         Ok(ReadContent {
             bytes,
             mime_type,
             exported_as: None,
         })
+    }
+
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let target_path = self.extract_path(target)?;
+        if target_path == "/" {
+            return Err(StorageError::InvalidInput(
+                "cannot hash content of a folder".into(),
+            ));
+        }
+
+        let resp = self.get_with_safe_redirects(&target_path).await?;
+        hash_response_limited(resp, max_bytes)
+            .await
+            .map_err(|err| self.redact_error(err))
     }
 
     async fn create_folder(&self, parent: &NodeRef, name: &str) -> Result<Entry, StorageError> {
@@ -942,33 +1077,193 @@ impl StorageProvider for WebDavProvider {
         Ok(())
     }
 
-    async fn list_shares(&self, _target: &NodeRef) -> Result<Vec<ShareLink>, StorageError> {
-        Err(StorageError::Unsupported(format!(
-            "{} does not support public share links via WebDAV",
-            self.kind.display_name()
-        )))
+    async fn list_shares(&self, target: &NodeRef) -> Result<Vec<ShareLink>, StorageError> {
+        if !self.nextcloud_ocs {
+            return Err(StorageError::Unsupported(format!(
+                "{} does not support public share links via WebDAV",
+                self.kind.display_name()
+            )));
+        }
+
+        let target_path = self.extract_path(target)?;
+        let ocs_path = self.full_logical_path(&target_path);
+
+        let mut url = self.ocs_shares_url();
+        url.query_pairs_mut()
+            .append_pair("format", "json")
+            .append_pair("path", &ocs_path);
+
+        let resp = self
+            .client
+            .get(url)
+            .header(AUTHORIZATION, self.auth.authorization_header())
+            .header("OCS-APIRequest", "true")
+            .send()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        let status = resp.status();
+        let retry_after = parse_retry_after(&resp);
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "OCS GET shares",
+                &target_path,
+                retry_after,
+            ));
+        }
+
+        let env: OcsEnvelope = serde_json::from_str(&body).map_err(|err| {
+            StorageError::Provider(format!(
+                "failed to parse Nextcloud OCS shares response for `{target_path}`: {}",
+                self.redact(&err.to_string())
+            ))
+        })?;
+        self.check_ocs_meta(env.ocs.meta.as_ref(), "OCS GET shares", &target_path)?;
+
+        let Some(data) = env.ocs.data else {
+            return Ok(Vec::new());
+        };
+        if data.is_null() {
+            return Ok(Vec::new());
+        }
+
+        let shares: Vec<OcsShare> = serde_json::from_value(data).map_err(|err| {
+            StorageError::Provider(format!(
+                "invalid Nextcloud OCS shares array for `{target_path}`: {}",
+                self.redact(&err.to_string())
+            ))
+        })?;
+
+        Ok(shares
+            .into_iter()
+            .filter_map(OcsShare::into_share_link)
+            .collect())
     }
 
     async fn create_share(
         &self,
-        _target: &NodeRef,
-        _expires_in_secs: Option<u64>,
+        target: &NodeRef,
+        expires_in_secs: Option<u64>,
     ) -> Result<ShareLink, StorageError> {
-        Err(StorageError::Unsupported(format!(
-            "{} does not support public share links via WebDAV",
-            self.kind.display_name()
-        )))
+        if !self.nextcloud_ocs {
+            return Err(StorageError::Unsupported(format!(
+                "{} does not support public share links via WebDAV",
+                self.kind.display_name()
+            )));
+        }
+
+        let target_path = self.extract_path(target)?;
+        let ocs_path = self.full_logical_path(&target_path);
+
+        let mut params: Vec<(&str, String)> = vec![
+            ("path", ocs_path),
+            ("shareType", "3".to_owned()),
+            ("permissions", "1".to_owned()),
+        ];
+
+        if let Some(secs) = expires_in_secs {
+            if secs == 0 {
+                return Err(StorageError::InvalidInput(
+                    "expires_in_secs must be greater than 0".into(),
+                ));
+            }
+            let secs_i64 = i64::try_from(secs).map_err(|_| {
+                StorageError::InvalidInput("expires_in_secs is out of range".into())
+            })?;
+            let expire_dt = Utc::now()
+                .checked_add_signed(TimeDelta::seconds(secs_i64))
+                .ok_or_else(|| StorageError::InvalidInput("expires_in_secs overflow".into()))?;
+            params.push(("expireDate", expire_dt.format("%Y-%m-%d").to_string()));
+        }
+
+        let mut url = self.ocs_shares_url();
+        url.query_pairs_mut().append_pair("format", "json");
+
+        let resp = self
+            .client
+            .post(url)
+            .header(AUTHORIZATION, self.auth.authorization_header())
+            .header("OCS-APIRequest", "true")
+            .form(&params)
+            .send()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        let status = resp.status();
+        let retry_after = parse_retry_after(&resp);
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| StorageError::Transport(self.redact(&err.to_string())))?;
+
+        if !status.is_success() {
+            return Err(self.map_http_error(
+                status,
+                &body,
+                "OCS POST share",
+                &target_path,
+                retry_after,
+            ));
+        }
+
+        let env: OcsEnvelope = serde_json::from_str(&body).map_err(|err| {
+            StorageError::Provider(format!(
+                "failed to parse Nextcloud OCS create_share response for `{target_path}`: {}",
+                self.redact(&err.to_string())
+            ))
+        })?;
+        self.check_ocs_meta(env.ocs.meta.as_ref(), "OCS POST share", &target_path)?;
+
+        let data = env.ocs.data.ok_or_else(|| {
+            StorageError::Provider(format!(
+                "Nextcloud OCS create_share for `{target_path}` returned empty data"
+            ))
+        })?;
+        let share: OcsShare = serde_json::from_value(data).map_err(|err| {
+            StorageError::Provider(format!(
+                "invalid Nextcloud OCS share object for `{target_path}`: {}",
+                self.redact(&err.to_string())
+            ))
+        })?;
+
+        share.into_share_link().ok_or_else(|| {
+            StorageError::Provider(format!(
+                "Nextcloud OCS create_share for `{target_path}` returned a share without url"
+            ))
+        })
     }
 
     async fn revoke_share(
         &self,
-        _target: &NodeRef,
-        _share_id: Option<&str>,
+        target: &NodeRef,
+        share_id: Option<&str>,
     ) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(format!(
-            "{} does not support public share links via WebDAV",
-            self.kind.display_name()
-        )))
+        if !self.nextcloud_ocs {
+            return Err(StorageError::Unsupported(format!(
+                "{} does not support public share links via WebDAV",
+                self.kind.display_name()
+            )));
+        }
+
+        let target_path = self.extract_path(target)?;
+        if let Some(id) = share_id {
+            return self.delete_ocs_share(id, &target_path).await;
+        }
+
+        let shares = self.list_shares(target).await?;
+        for share in shares {
+            if let Some(id) = share.id.as_deref() {
+                self.delete_ocs_share(id, &target_path).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1007,6 +1302,82 @@ fn normalize_dav_path(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Nextcloud / ownCloud OCS Share API v1 JSON models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct OcsEnvelope {
+    ocs: OcsBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct OcsBody {
+    #[serde(default)]
+    meta: Option<OcsMeta>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OcsMeta {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    statuscode: Option<u16>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OcsShare {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    permissions: Option<u32>,
+    #[serde(default)]
+    expiration: Option<String>,
+}
+
+impl OcsShare {
+    fn id_string(&self) -> Option<String> {
+        match self.id.as_ref()? {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    fn into_share_link(self) -> Option<ShareLink> {
+        let id = self.id_string();
+        let url = self
+            .url
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())?;
+        let role = match self.permissions {
+            Some(p) if (p & !1) != 0 => "editor",
+            _ => "reader",
+        }
+        .to_owned();
+        let expires_at = self
+            .expiration
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        Some(ShareLink {
+            id,
+            url,
+            role,
+            expires_at,
+            is_presigned: false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WebDAV 207 Multi-Status XML parser (namespace-prefix agnostic)
 // ---------------------------------------------------------------------------
 
@@ -1019,6 +1390,9 @@ struct DavProps {
     creation_date: Option<String>,
     content_type: Option<String>,
     etag: Option<String>,
+    md5: Option<String>,
+    sha1: Option<String>,
+    sha256: Option<String>,
     quota_used_bytes: Option<u64>,
     quota_available_bytes: Option<u64>,
 }
@@ -1046,11 +1420,38 @@ impl DavProps {
         if other.etag.is_some() {
             self.etag = other.etag;
         }
+        if other.md5.is_some() {
+            self.md5 = other.md5;
+        }
+        if other.sha1.is_some() {
+            self.sha1 = other.sha1;
+        }
+        if other.sha256.is_some() {
+            self.sha256 = other.sha256;
+        }
         if other.quota_used_bytes.is_some() {
             self.quota_used_bytes = other.quota_used_bytes;
         }
         if other.quota_available_bytes.is_some() {
             self.quota_available_bytes = other.quota_available_bytes;
+        }
+    }
+}
+
+fn parse_oc_checksums(raw: &str, props: &mut DavProps) {
+    for token in raw.split_whitespace() {
+        let Some((algo, digest)) = token.split_once(':') else {
+            continue;
+        };
+        let digest = digest.trim().to_ascii_lowercase();
+        if digest.is_empty() {
+            continue;
+        }
+        match algo.trim().to_ascii_uppercase().as_str() {
+            "SHA256" | "SHA-256" => props.sha256 = Some(digest),
+            "SHA1" | "SHA-1" => props.sha1 = Some(digest),
+            "MD5" => props.md5 = Some(digest),
+            _ => {}
         }
     }
 }
@@ -1185,6 +1586,11 @@ fn parse_multistatus(xml: &str) -> Result<Vec<DavResponse>, String> {
                         (Some("prop"), "getetag") if in_propstat && !trimmed.is_empty() => {
                             cur_propstat_props.etag = Some(trimmed.to_owned());
                         }
+                        (Some("prop"), "checksums") | (Some("checksums"), "checksum")
+                            if in_propstat && !trimmed.is_empty() =>
+                        {
+                            parse_oc_checksums(trimmed, &mut cur_propstat_props);
+                        }
                         (Some("prop"), "quota-used-bytes") if in_propstat => {
                             if let Ok(n) = trimmed.parse::<u64>() {
                                 cur_propstat_props.quota_used_bytes = Some(n);
@@ -1282,5 +1688,49 @@ mod tests {
         assert_eq!(parsed[0].props.display_name.as_deref(), Some("A&B <1>.txt"));
         assert_eq!(parsed[0].props.content_length, Some(10));
         assert!(!parsed[0].props.is_collection);
+    }
+
+    #[test]
+    fn derives_ocs_shares_url_with_and_without_subpath_prefix() {
+        let auth = WebDavCredentials::Basic {
+            username: "alice".into(),
+            password: SecretString::new("pw"),
+        };
+
+        let p1 = WebDavProvider::new_for_test(
+            "https://cloud.example.com/nextcloud/remote.php/dav/files/alice",
+            None,
+            auth.clone(),
+            ProviderKind::WebDav,
+        )
+        .unwrap();
+        assert_eq!(
+            p1.ocs_shares_url().as_str(),
+            "https://cloud.example.com/nextcloud/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        );
+
+        let p2 = WebDavProvider::new_for_test(
+            "https://cloud.example.com:8443/remote.php/dav/files/alice",
+            None,
+            auth.clone(),
+            ProviderKind::WebDav,
+        )
+        .unwrap();
+        assert_eq!(
+            p2.ocs_shares_url().as_str(),
+            "https://cloud.example.com:8443/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        );
+
+        let p3 = WebDavProvider::new_for_test(
+            "https://webdav.example.com/dav",
+            None,
+            auth,
+            ProviderKind::WebDav,
+        )
+        .unwrap();
+        assert_eq!(
+            p3.ocs_shares_url().as_str(),
+            "https://webdav.example.com/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        );
     }
 }

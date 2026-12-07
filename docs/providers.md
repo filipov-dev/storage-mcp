@@ -4,12 +4,12 @@
 
 | Провайдер | Транспорт | Вход | Нативные хэши | Публичные ссылки (`share`) |
 | --- | --- | --- | --- | --- |
-| **Яндекс Диск** | REST API (`cloud-api.yandex.net/v1/disk`) | OAuth 2.0 (браузер) | `md5`, `sha256` | Да (`publish` / `unpublish`) |
-| **Google Drive** | Drive API v3 | OAuth 2.0 (браузер) | `md5`, `sha1`, `sha256` *(кроме Google Docs)* | Да (`anyone` / `reader`) |
-| **OneDrive Personal** | Microsoft Graph API (`consumers`) | OAuth 2.0 (браузер, PKCE) | `quickXorHash`, `sha1`, `sha256` | Да (`createLink`, anonymous) |
-| **Облако Mail.ru** | WebDAV (`webdav.cloud.mail.ru`) | Логин + пароль приложения | `etag` | Нет |
-| **WebDAV (свой сервер)** | HTTPS WebDAV | Basic (логин/пароль) или Bearer | `etag` | Нет |
-| **S3-совместимое** | S3 REST + AWS SigV4 | Access Key ID + Secret Access Key | `etag`, опц. `sha256`/`sha1`/`crc32` | Да (временный Presigned GET URL) |
+| **Яндекс Диск** | REST API (`cloud-api.yandex.net/v1/disk`) | OAuth 2.0 (браузер) | `md5`, `sha256` | Да (`publish` / `unpublish`), корзина |
+| **Google Drive** | Drive API v3 (+ Shared Drives) | OAuth 2.0 (браузер) | `md5`, `sha1`, `sha256` *(кроме Google Docs)* | Да (`anyone` / `reader`), поиск, корзина, версии |
+| **OneDrive / M365** | Microsoft Graph API (`consumers` или свой tenant) | OAuth 2.0 (браузер, PKCE) | `quickXorHash`, `sha1`, `sha256` | Да (`createLink`), поиск, версии |
+| **Облако Mail.ru** | WebDAV (`webdav.cloud.mail.ru`) | Логин + пароль приложения | `etag` (+ потоковый SHA-256) | Нет |
+| **WebDAV / Nextcloud** | HTTPS WebDAV (+ `oc:checksums`, OCS Share API) | Basic (логин/пароль) или Bearer | `etag`, опц. `oc:checksums` (`sha256`/`sha1`/`md5`) | Да при включённом Nextcloud OCS |
+| **S3-совместимое** | S3 REST + AWS SigV4 | Access Key ID + Secret Access Key | `etag`, опц. `sha256`/`sha1`/`crc32` | Да (временный Presigned GET URL), версии бакета |
 
 Общее для всех провайдеров:
 - Подключения идут только по HTTPS с проверкой сертификата сервера.
@@ -19,11 +19,11 @@
 
 1. Зарегистрируйте приложение на <https://oauth.yandex.ru/client/new>:
    - платформа: «Веб-сервисы»;
-   - Redirect URI: ровно `http://127.0.0.1:8765` (Яндекс проверяет порт буквально);
+   - Redirect URI: оставьте стандартный `https://oauth.yandex.ru/verification_code` (Яндекс покажет код подтверждения прямо в браузере, его нужно вставить в TUI);
    - права доступа («Яндекс Диск REST API»): для чтения достаточно `cloud_api:disk.info` и `cloud_api:disk.read`, для записи/удаления/публикации добавьте `cloud_api:disk.write`.
 2. В `storage-mcp ui` → `1 Storage`: выберите `Yandex Disk (REST API)`, укажите `OAuth client ID` и режим прав (`read_only` или `read_write`), сохраните (`s`).
-3. Если Яндекс выдал Client secret, задайте его через `[ Set OAuth client secret ]`.
-4. Нажмите `[ Sign in with browser ]` и разрешите доступ.
+3. При необходимости задайте Client secret через `[ Set OAuth client secret ]` (при входе с PKCE он опционален).
+4. Нажмите `[ Sign in with browser ]`, разрешите доступ в браузере, скопируйте показанный код подтверждения и вставьте его в окно TUI.
 
 > Если вы хотите подключить Яндекс Диск по WebDAV без регистрации OAuth-приложения, выберите провайдер `WebDAV (custom server)` с адресом `https://webdav.yandex.ru`, логином Яндекса и паролем приложения.
 
@@ -41,10 +41,11 @@
 - Адресация и правила политики привязаны к стабильным `file_id`, а не к текстовым путям.
 - Если в одной папке есть файлы с одинаковым именем, обращение по `path` возвращает список кандидатов с `id`, датой и размером.
 - Виртуальные документы Google Docs / Sheets / Slides при чтении автоматически экспортируются (`text/markdown`, `text/csv`, `text/plain`).
+- **Shared Drives (Google Workspace):** включите `Google Shared Drives` (`google_include_shared_drives = true`) и при необходимости укажите `Google Drive ID` (`google_drive_id`), чтобы работать с конкретным общим диском как с корнем.
 
-## OneDrive Personal (Microsoft Graph API)
+## OneDrive Personal / Microsoft 365 (Microsoft Graph API)
 
-Поддерживаются личные аккаунты Microsoft (`@outlook.com`, `@hotmail.com`, `@live.com`, арендатор `consumers`). Секрет клиента не требуется: используется публичный клиент с PKCE.
+По умолчанию используются личные аккаунты Microsoft (`@outlook.com`, `@hotmail.com`, `@live.com`, арендатор `consumers`). Для корпоративных аккаунтов Microsoft 365 / Entra ID задайте поле `OneDrive Entra tenant` (`onedrive_tenant`: `organizations`, `common`, GUID арендатора или домен вида `contoso.onmicrosoft.com`). Секрет клиента не требуется: используется публичный клиент с PKCE.
 
 1. В [Microsoft Entra](https://entra.microsoft.com) → **App registrations** → **New registration**:
    - **Supported account types:** «Personal Microsoft accounts only» (или «Multitenant and personal Microsoft accounts»);
@@ -66,7 +67,8 @@
 
 1. В `storage-mcp ui` → `1 Storage`: выберите `WebDAV (custom server)`.
 2. Укажите `Endpoint` (например, `https://cloud.example.com/remote.php/dav/files/alice`), опциональный `Root path` и способ аутентификации (`Basic` или `Bearer`).
-3. Сохраните (`s`) и задайте пароль или Bearer-токен.
+3. Для Nextcloud / ownCloud включите `Nextcloud OCS shares` (`webdav_nextcloud_ocs = true`), чтобы активировать `list_shares`, `create_share` и `revoke_share` через OCS Share API; контрольные суммы `oc:checksums` разбираются автоматически из `PROPFIND`.
+4. Сохраните (`s`) и задайте пароль или Bearer-токен.
 
 ## S3-совместимые хранилища
 

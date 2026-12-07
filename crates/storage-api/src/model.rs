@@ -174,6 +174,50 @@ pub struct Capabilities {
     pub folder_size_is_native: bool,
 }
 
+/// Result of streaming SHA-256 calculation on the server side without returning file bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamHashResult {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// One entry in a cloud provider's trash / recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashEntry {
+    /// Provider trash identifier (path in Yandex Disk trash or file ID in Google Drive).
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub kind: EntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
+/// One page of trash entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashPage {
+    pub entries: Vec<TrashEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One historical version/revision of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    pub version_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub is_latest: bool,
+    #[serde(default, skip_serializing_if = "FileHashes::is_empty")]
+    pub hashes: FileHashes,
+}
+
 /// Normalize a storage path into canonical `/a/b/c` form (or `/` for root).
 ///
 /// Rejects control characters, NUL bytes, backslashes, and `.` / `..` traversal segments.

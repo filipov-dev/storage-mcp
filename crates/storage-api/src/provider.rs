@@ -1,10 +1,16 @@
 //! Unified async trait implemented by all six storage providers and test mocks.
 
+use std::collections::VecDeque;
+
 use async_trait::async_trait;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::ProviderKind;
 use crate::error::StorageError;
-use crate::model::{Capabilities, Entry, ListPage, NodeRef, ReadContent, ShareLink, StorageInfo};
+use crate::model::{
+    Capabilities, Entry, EntryKind, FileVersion, ListPage, NodeRef, ReadContent, ShareLink,
+    StorageInfo, StreamHashResult, TrashPage,
+};
 
 /// Unified provider interface for cloud and object storages.
 #[async_trait]
@@ -98,4 +104,137 @@ pub trait StorageProvider: Send + Sync {
         target: &NodeRef,
         share_id: Option<&str>,
     ) -> Result<(), StorageError>;
+
+    /// Compute SHA-256 of a file on the server side without returning file bytes to the caller.
+    ///
+    /// Providers with streaming HTTP downloads (`WebDavProvider`, `S3Provider`, etc.) should
+    /// override this to hash response chunks directly without buffering the whole file.
+    async fn stream_sha256(
+        &self,
+        target: &NodeRef,
+        max_bytes: u64,
+    ) -> Result<StreamHashResult, StorageError> {
+        let content = self.read_content(target, max_bytes, None).await?;
+        let sha256 = hex::encode(Sha256::digest(&content.bytes));
+        Ok(StreamHashResult {
+            sha256,
+            bytes: content.bytes.len() as u64,
+        })
+    }
+
+    /// Search entries by name substring starting from `root`.
+    ///
+    /// Providers with native search APIs (Google Drive, OneDrive) override this; others fall
+    /// back to a bounded BFS traversal via `list_children`.
+    async fn search(
+        &self,
+        root: &NodeRef,
+        query: &str,
+        max_results: usize,
+        max_depth: usize,
+    ) -> Result<Vec<Entry>, StorageError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Err(StorageError::InvalidInput("search query is empty".into()));
+        }
+        let max_results = max_results.clamp(1, 500);
+        let max_depth = max_depth.min(20);
+        let mut results = Vec::new();
+        let mut queue: VecDeque<(NodeRef, usize)> = VecDeque::new();
+        queue.push_back((root.clone(), 0));
+        let mut requests = 0usize;
+        const MAX_REQUESTS: usize = 200;
+
+        while let Some((folder, depth)) = queue.pop_front() {
+            if results.len() >= max_results || requests >= MAX_REQUESTS {
+                break;
+            }
+            let mut cursor: Option<String> = None;
+            loop {
+                if requests >= MAX_REQUESTS {
+                    break;
+                }
+                requests += 1;
+                let page = self.list_children(&folder, cursor.as_deref(), 200).await?;
+                for entry in page.entries {
+                    if entry.name.to_lowercase().contains(&needle) {
+                        results.push(entry.clone());
+                        if results.len() >= max_results {
+                            break;
+                        }
+                    }
+                    if entry.kind == EntryKind::Folder && depth < max_depth {
+                        let next_ref = match (&entry.id, &entry.path) {
+                            (Some(id), _)
+                                if self.capabilities().addressing
+                                    == crate::AddressingMode::IdBased =>
+                            {
+                                NodeRef::Id(id.clone())
+                            }
+                            (_, Some(p)) => NodeRef::Path(p.clone()),
+                            (Some(id), None) => NodeRef::Id(id.clone()),
+                            (None, None) => continue,
+                        };
+                        queue.push_back((next_ref, depth + 1));
+                    }
+                }
+                if results.len() >= max_results {
+                    break;
+                }
+                match page.next_cursor {
+                    Some(c) if !c.is_empty() => cursor = Some(c),
+                    _ => break,
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// List entries currently in the provider's trash / recycle bin.
+    async fn list_trash(
+        &self,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<TrashPage, StorageError> {
+        Err(StorageError::Unsupported(
+            "trash listing is not supported by this provider".into(),
+        ))
+    }
+
+    /// Restore an entry from the provider's trash by its trash ID / trash path.
+    async fn restore_trash(&self, _trash_id: &str) -> Result<Entry, StorageError> {
+        Err(StorageError::Unsupported(
+            "restoring from trash is not supported by this provider".into(),
+        ))
+    }
+
+    /// Permanently delete an entry from the provider's trash.
+    async fn purge_trash(&self, _trash_id: &str) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported(
+            "purging trash entries is not supported by this provider".into(),
+        ))
+    }
+
+    /// List historical versions/revisions of a file.
+    async fn list_versions(
+        &self,
+        _target: &NodeRef,
+        _limit: usize,
+    ) -> Result<Vec<FileVersion>, StorageError> {
+        Err(StorageError::Unsupported(
+            "file version history is not supported by this provider".into(),
+        ))
+    }
+
+    /// Read the content of a specific historical version/revision of a file.
+    async fn read_version(
+        &self,
+        _target: &NodeRef,
+        _version_id: &str,
+        _max_bytes: u64,
+    ) -> Result<ReadContent, StorageError> {
+        Err(StorageError::Unsupported(
+            "reading historical file versions is not supported by this provider".into(),
+        ))
+    }
 }

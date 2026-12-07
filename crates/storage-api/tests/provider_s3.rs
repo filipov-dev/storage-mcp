@@ -1,6 +1,7 @@
 //! Integration tests for `S3Provider` using `wiremock` and AWS SigV4 vectors.
 
 use chrono::{TimeZone as _, Utc};
+use sha2::{Digest as _, Sha256};
 use storage_api::config::{
     MAX_S3_PRESIGN_TTL_SECS, ProviderKind, S3AddressingStyle, StorageAccountConfig,
 };
@@ -662,4 +663,285 @@ fn from_account_loads_secrets_from_store() {
 
     let provider = S3Provider::from_account("yc", &cfg, &store).unwrap();
     assert_eq!(provider.kind(), ProviderKind::S3);
+}
+
+#[tokio::test]
+async fn stream_sha256_hashes_signed_get_and_enforces_limit() {
+    let server = MockServer::start().await;
+    let payload = b"s3 streaming sha256 test payload";
+    let expected_hex = hex::encode(Sha256::digest(payload));
+
+    Mock::given(method("GET"))
+        .and(path("/bucket/logs/app.log"))
+        .and(header_exists("authorization"))
+        .and(header_exists("x-amz-date"))
+        .and(header_exists("x-amz-content-sha256"))
+        .respond_with(move |req: &Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIA_HASH/") {
+                return ResponseTemplate::new(403).set_body_string("missing SigV4 auth");
+            }
+            ResponseTemplate::new(200).set_body_bytes(payload.to_vec())
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/bucket/logs/missing.log"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"<Error><Code>NoSuchKey</Code><Message>Key not found</Message></Error>"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let provider = S3Provider::new_for_test(
+        &server.uri(),
+        "us-east-1",
+        "bucket",
+        None,
+        S3AddressingStyle::PathStyle,
+        "AKIA_HASH",
+        "SECRET_HASH",
+        3600,
+    )
+    .unwrap();
+
+    let hashed = provider
+        .stream_sha256(&NodeRef::Path("/logs/app.log".into()), 1024)
+        .await
+        .unwrap();
+    assert_eq!(hashed.sha256, expected_hex);
+    assert_eq!(hashed.bytes, payload.len() as u64);
+
+    let too_large = provider
+        .stream_sha256(&NodeRef::Path("/logs/app.log".into()), 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        too_large,
+        StorageError::TooLarge { limit: 10, .. }
+    ));
+
+    let missing = provider
+        .stream_sha256(&NodeRef::Path("/logs/missing.log".into()), 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, StorageError::NotFound(_)));
+
+    assert!(matches!(
+        provider.stream_sha256(&NodeRef::root_path(), 1024).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn list_versions_filters_exact_key_and_parses_version_xml() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/bucket"))
+        .and(query_param("versions", ""))
+        .and(query_param("prefix", "docs/report.pdf"))
+        .and(query_param("max-keys", "10"))
+        .and(header_exists("authorization"))
+        .and(header_exists("x-amz-date"))
+        .respond_with(|req: &Request| {
+            // Verify SigV4 canonical alphabetical query order: max-keys, prefix, versions
+            let query = req.url.query().unwrap_or("");
+            if query != "max-keys=10&prefix=docs%2Freport.pdf&versions=" {
+                return ResponseTemplate::new(400)
+                    .set_body_string(format!("unexpected query string: {query}"));
+            }
+            ResponseTemplate::new(200).set_body_string(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                    <Name>bucket</Name>
+                    <Prefix>docs/report.pdf</Prefix>
+                    <MaxKeys>10</MaxKeys>
+                    <IsTruncated>false</IsTruncated>
+                    <Version>
+                        <Key>docs/report.pdf</Key>
+                        <VersionId>ver-2</VersionId>
+                        <IsLatest>true</IsLatest>
+                        <LastModified>2026-03-01T12:00:00.000Z</LastModified>
+                        <ETag>&quot;etag-v2&quot;</ETag>
+                        <Size>2048</Size>
+                        <Owner>
+                            <ID>owner-1</ID>
+                            <DisplayName>alice</DisplayName>
+                        </Owner>
+                    </Version>
+                    <Version>
+                        <Key>docs/report.pdf.bak</Key>
+                        <VersionId>other-file-v1</VersionId>
+                        <IsLatest>true</IsLatest>
+                        <LastModified>2026-03-01T11:00:00.000Z</LastModified>
+                        <ETag>"etag-other"</ETag>
+                        <Size>512</Size>
+                    </Version>
+                    <DeleteMarker>
+                        <Key>docs/report.pdf</Key>
+                        <VersionId>dm-1</VersionId>
+                        <IsLatest>false</IsLatest>
+                        <LastModified>2026-02-15T00:00:00.000Z</LastModified>
+                    </DeleteMarker>
+                    <Version>
+                        <Key>docs/report.pdf</Key>
+                        <VersionId>ver-1</VersionId>
+                        <IsLatest>false</IsLatest>
+                        <LastModified>2026-02-01T08:30:00.000Z</LastModified>
+                        <ETag>"etag-v1"</ETag>
+                        <Size>1024</Size>
+                    </Version>
+                </ListVersionsResult>"#,
+            )
+        })
+        .mount(&server)
+        .await;
+
+    let provider = S3Provider::new_for_test(
+        &server.uri(),
+        "us-east-1",
+        "bucket",
+        None,
+        S3AddressingStyle::PathStyle,
+        "ak",
+        "sk",
+        3600,
+    )
+    .unwrap();
+
+    let versions = provider
+        .list_versions(&NodeRef::Path("/docs/report.pdf".into()), 10)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+
+    assert_eq!(versions[0].version_id, "ver-2");
+    assert!(versions[0].is_latest);
+    assert_eq!(
+        versions[0].modified_at.as_deref(),
+        Some("2026-03-01T12:00:00.000Z")
+    );
+    assert_eq!(versions[0].size, Some(2048));
+    assert_eq!(versions[0].hashes.etag.as_deref(), Some("etag-v2"));
+
+    assert_eq!(versions[1].version_id, "ver-1");
+    assert!(!versions[1].is_latest);
+    assert_eq!(
+        versions[1].modified_at.as_deref(),
+        Some("2026-02-01T08:30:00.000Z")
+    );
+    assert_eq!(versions[1].size, Some(1024));
+    assert_eq!(versions[1].hashes.etag.as_deref(), Some("etag-v1"));
+
+    assert!(matches!(
+        provider.list_versions(&NodeRef::root_path(), 10).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn read_version_sends_signed_version_id_query_param_and_enforces_limit() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/bucket/docs/report.pdf"))
+        .and(query_param("versionId", "ver-1"))
+        .and(header_exists("authorization"))
+        .and(header_exists("x-amz-date"))
+        .and(header_exists("x-amz-content-sha256"))
+        .respond_with(|req: &Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIA_VER/") {
+                return ResponseTemplate::new(403).set_body_string("missing SigV4 auth");
+            }
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/pdf")
+                .set_body_bytes(b"old pdf bytes v1".to_vec())
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/bucket/docs/report.pdf"))
+        .and(query_param("versionId", "missing-ver"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            r#"<Error><Code>NoSuchVersion</Code><Message>The specified version does not exist.</Message></Error>"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let provider = S3Provider::new_for_test(
+        &server.uri(),
+        "us-east-1",
+        "bucket",
+        None,
+        S3AddressingStyle::PathStyle,
+        "AKIA_VER",
+        "SECRET_VER",
+        3600,
+    )
+    .unwrap();
+
+    // Verify SigV4 signing includes versionId in canonical_query
+    let signed = provider
+        .sign_request(
+            "GET",
+            Some("docs/report.pdf"),
+            &[("versionId", "ver-1")],
+            &[],
+            b"",
+        )
+        .unwrap();
+    assert_eq!(signed.canonical_query, "versionId=ver-1");
+    assert!(
+        signed
+            .url
+            .ends_with("/bucket/docs/report.pdf?versionId=ver-1")
+    );
+
+    let content = provider
+        .read_version(&NodeRef::Path("/docs/report.pdf".into()), "ver-1", 1024)
+        .await
+        .unwrap();
+    assert_eq!(content.bytes, b"old pdf bytes v1");
+    assert_eq!(content.mime_type.as_deref(), Some("application/pdf"));
+
+    let too_large = provider
+        .read_version(&NodeRef::Path("/docs/report.pdf".into()), "ver-1", 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(too_large, StorageError::TooLarge { limit: 4, .. }));
+
+    let missing = provider
+        .read_version(
+            &NodeRef::Path("/docs/report.pdf".into()),
+            "missing-ver",
+            1024,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, StorageError::NotFound(_)));
+
+    assert!(matches!(
+        provider
+            .read_version(&NodeRef::Path("/docs/report.pdf".into()), "  ", 1024)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        provider
+            .read_version(&NodeRef::root_path(), "ver-1", 1024)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
 }

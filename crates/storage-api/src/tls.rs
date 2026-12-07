@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use reqwest::Client;
 use reqwest::redirect::Policy as RedirectPolicy;
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::error::StorageError;
+use crate::model::StreamHashResult;
 
 /// Default connect timeout for storage HTTP calls.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -122,6 +124,43 @@ pub async fn read_response_limited(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// Stream an HTTP response body directly into a SHA-256 hasher up to `max_bytes`,
+/// without buffering the file payload in memory.
+pub async fn hash_response_limited(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<StreamHashResult, StorageError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes
+    {
+        return Err(StorageError::TooLarge {
+            limit: max_bytes,
+            actual: Some(len),
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| StorageError::Transport(format!("failed reading response body: {err}")))?
+    {
+        let next_len = total.saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(StorageError::TooLarge {
+                limit: max_bytes,
+                actual: Some(next_len),
+            });
+        }
+        hasher.update(&chunk);
+        total = next_len;
+    }
+    Ok(StreamHashResult {
+        sha256: hex::encode(hasher.finalize()),
+        bytes: total,
+    })
 }
 
 #[cfg(test)]

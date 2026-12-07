@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use mcp_kit::{AccessLevel as KitAccessLevel, ProfileAccess};
 use serde::{Deserialize, Serialize};
 use storage_api::config::StorageAccountConfig;
 use storage_api::credentials::{CredentialStore, validate_profile_name};
@@ -24,12 +25,20 @@ pub const MAX_JOURNAL_RETENTION_DAYS: u32 = 3650;
 pub const DEFAULT_MAX_READ_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_MAX_WRITE_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawProfile")]
 pub struct Profile {
     #[serde(flatten)]
     pub account: StorageAccountConfig,
+    /// Local directories approved for `download_to_local` and `upload_from_local` (absolute paths).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_path: Vec<PathBuf>,
     pub journal_retention_days: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_read_bytes: Option<u64>,
@@ -38,6 +47,10 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_hash_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_hash_on_meta: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
 }
 
@@ -45,6 +58,8 @@ pub struct Profile {
 struct RawProfile {
     #[serde(flatten)]
     account: StorageAccountConfig,
+    #[serde(default)]
+    allow_path: Vec<PathBuf>,
     #[serde(default = "default_retention")]
     journal_retention_days: u32,
     #[serde(default)]
@@ -53,6 +68,10 @@ struct RawProfile {
     max_write_bytes: Option<u64>,
     #[serde(default)]
     max_response_bytes: Option<usize>,
+    #[serde(default)]
+    max_hash_bytes: Option<u64>,
+    #[serde(default)]
+    allow_hash_on_meta: bool,
     #[serde(default)]
     log_level: Option<String>,
     #[serde(flatten)]
@@ -76,10 +95,13 @@ impl TryFrom<RawProfile> for Profile {
         }
         Ok(Self {
             account: raw.account,
+            allow_path: raw.allow_path,
             journal_retention_days: raw.journal_retention_days,
             max_read_bytes: raw.max_read_bytes,
             max_write_bytes: raw.max_write_bytes,
             max_response_bytes: raw.max_response_bytes,
+            max_hash_bytes: raw.max_hash_bytes,
+            allow_hash_on_meta: raw.allow_hash_on_meta,
             log_level: raw.log_level,
         })
     }
@@ -89,16 +111,35 @@ impl Profile {
     pub fn new(account: StorageAccountConfig) -> Self {
         Self {
             account,
+            allow_path: Vec::new(),
             journal_retention_days: DEFAULT_JOURNAL_RETENTION_DAYS,
             max_read_bytes: None,
             max_write_bytes: None,
             max_response_bytes: None,
+            max_hash_bytes: None,
+            allow_hash_on_meta: false,
             log_level: None,
         }
     }
 
+    /// Profile access descriptor for `mcp_kit::approval` (`allow_path` directories).
+    ///
+    /// Cloud tree rights live in the approved `Policy` keychain entry; here `mcp_kit` tracks
+    /// owner approval of local filesystem directories (`allow_path`).
+    pub fn access(&self) -> ProfileAccess {
+        ProfileAccess::new(KitAccessLevel::Read, self.allow_path.clone())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         self.account.validate()?;
+        for path in &self.allow_path {
+            if !path.is_absolute() {
+                bail!(
+                    "allowed directory `{}` is not an absolute path",
+                    path.display()
+                );
+            }
+        }
         if self.journal_retention_days == 0
             || self.journal_retention_days > MAX_JOURNAL_RETENTION_DAYS
         {
@@ -106,6 +147,18 @@ impl Profile {
                 "journal retention must be 1-{MAX_JOURNAL_RETENTION_DAYS} days, got {}",
                 self.journal_retention_days
             );
+        }
+        if let Some(0) = self.max_read_bytes {
+            bail!("max_read_bytes must be greater than 0");
+        }
+        if let Some(0) = self.max_write_bytes {
+            bail!("max_write_bytes must be greater than 0");
+        }
+        if let Some(0) = self.max_response_bytes {
+            bail!("max_response_bytes must be greater than 0");
+        }
+        if let Some(0) = self.max_hash_bytes {
+            bail!("max_hash_bytes must be greater than 0");
         }
         if let Some(filter) = &self.log_level {
             crate::cli::serve::check_log_filter(filter)?;

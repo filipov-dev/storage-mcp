@@ -1,0 +1,18 @@
+# Docker build context: only Cargo.toml, Cargo.lock and crates/ are needed.
+target
+**/target
+.git
+docs
+scripts
+*.md
+!crates/**/*.md
+.env
+.env.*
+.DS_Store
+*.log
+*.toml
+!Cargo.toml
+!crates/**/Cargo.toml
+secrets
+http.toml
+policy.json

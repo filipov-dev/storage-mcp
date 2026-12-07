@@ -25,7 +25,9 @@ use crate::tls::{DEFAULT_REQUEST_TIMEOUT, build_http_client};
 pub const YANDEX_AUTHORIZE_URL: &str = "https://oauth.yandex.ru/authorize";
 /// Yandex OAuth token endpoint.
 pub const YANDEX_TOKEN_URL: &str = "https://oauth.yandex.ru/token";
-/// Fixed local callback port for Yandex OAuth (Yandex validates exact Redirect URI port).
+/// Yandex OAuth built-in verification-code redirect URI (displays the code in the browser).
+pub const YANDEX_VERIFICATION_CODE_URI: &str = "https://oauth.yandex.ru/verification_code";
+/// Fixed local callback port for Yandex OAuth when loopback redirect is used.
 pub const YANDEX_CALLBACK_PORT: u16 = 8765;
 
 /// Google OAuth authorization endpoint.
@@ -63,6 +65,27 @@ impl RedirectHost {
     }
 }
 
+/// Validate a Microsoft Entra tenant identifier (`consumers`, `common`, `organizations`,
+/// tenant GUID, or verified domain name).
+pub fn validate_microsoft_tenant(raw: &str) -> Result<String, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(StorageError::InvalidInput(
+            "invalid Microsoft tenant".into(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "invalid Microsoft tenant `{trimmed}`: expected consumers, common, organizations, a \
+             GUID or domain name"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Static OAuth provider parameters.
 #[derive(Debug, Clone)]
 pub struct OAuthProviderSpec {
@@ -71,6 +94,9 @@ pub struct OAuthProviderSpec {
     pub scope: String,
     pub redirect_host: RedirectHost,
     pub fixed_port: Option<u16>,
+    /// When `Some`, the provider supports copy-paste verification-code sign-in
+    /// (e.g. `https://oauth.yandex.ru/verification_code`) without binding a local port.
+    pub verification_code_uri: Option<String>,
     pub extra_authorize_params: Vec<(String, String)>,
 }
 
@@ -92,6 +118,7 @@ impl OAuthProviderSpec {
                     scope: scope.to_owned(),
                     redirect_host: RedirectHost::Loopback,
                     fixed_port: Some(YANDEX_CALLBACK_PORT),
+                    verification_code_uri: Some(YANDEX_VERIFICATION_CODE_URI.to_owned()),
                     extra_authorize_params: vec![("force_confirm".into(), "yes".into())],
                 })
             }
@@ -106,6 +133,7 @@ impl OAuthProviderSpec {
                     scope: scope.to_owned(),
                     redirect_host: RedirectHost::Loopback,
                     fixed_port: None,
+                    verification_code_uri: None,
                     extra_authorize_params: vec![
                         ("access_type".into(), "offline".into()),
                         ("prompt".into(), "consent".into()),
@@ -117,12 +145,26 @@ impl OAuthProviderSpec {
                     OAuthScopeMode::ReadOnly => "Files.Read offline_access",
                     OAuthScopeMode::ReadWrite => "Files.ReadWrite offline_access",
                 };
+                let tenant = match account
+                    .onedrive_tenant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(t) => validate_microsoft_tenant(t)?,
+                    None => "consumers".to_owned(),
+                };
                 Ok(Self {
-                    authorize_url: ONEDRIVE_AUTHORIZE_URL.to_owned(),
-                    token_url: ONEDRIVE_TOKEN_URL.to_owned(),
+                    authorize_url: format!(
+                        "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"
+                    ),
+                    token_url: format!(
+                        "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+                    ),
                     scope: scope.to_owned(),
                     redirect_host: RedirectHost::Localhost,
                     fixed_port: None,
+                    verification_code_uri: None,
                     extra_authorize_params: Vec::new(),
                 })
             }
@@ -517,6 +559,87 @@ impl OAuthLogin {
     }
 }
 
+/// Interactive verification-code OAuth login (no local callback port; user copies the code
+/// displayed by `https://oauth.yandex.ru/verification_code` into `storage-mcp ui`).
+pub struct OAuthCodeLogin {
+    spec: OAuthProviderSpec,
+    client_id: String,
+    client_secret: Option<SecretString>,
+    pkce: Pkce,
+    redirect_uri: String,
+}
+
+impl OAuthCodeLogin {
+    pub fn start(
+        spec: OAuthProviderSpec,
+        client_id: String,
+        client_secret: Option<SecretString>,
+    ) -> Result<Self, StorageError> {
+        let redirect_uri = spec.verification_code_uri.clone().ok_or_else(|| {
+            StorageError::OAuth("verification-code flow is not configured for this provider".into())
+        })?;
+        Ok(Self {
+            spec,
+            client_id,
+            client_secret,
+            pkce: Pkce::generate(),
+            redirect_uri,
+        })
+    }
+
+    pub fn authorization_url(&self) -> Result<Url, StorageError> {
+        let mut url = Url::parse(&self.spec.authorize_url)
+            .map_err(|err| StorageError::OAuth(format!("invalid authorize URL: {err}")))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri)
+                .append_pair("scope", &self.spec.scope)
+                .append_pair("code_challenge", &self.pkce.challenge)
+                .append_pair("code_challenge_method", "S256");
+            for (k, v) in &self.spec.extra_authorize_params {
+                q.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// Exchange the user-pasted confirmation code + PKCE verifier and store the refresh token.
+    pub async fn exchange_and_store(
+        self,
+        code: &str,
+        store: &dyn CredentialStore,
+        profile: &str,
+    ) -> Result<TokenPair, StorageError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::OAuth("verification code is empty".into()));
+        }
+        let token_client =
+            TokenClient::new(self.spec.token_url, self.client_id, self.client_secret)?;
+        let pair = token_client
+            .exchange_code(
+                &SecretString::new(trimmed),
+                &self.redirect_uri,
+                &self.pkce.verifier,
+            )
+            .await?;
+        let refresh = pair.refresh_token.as_ref().ok_or_else(|| {
+            StorageError::OAuth(
+                "provider did not return a refresh_token; ensure offline access / consent is enabled"
+                    .into(),
+            )
+        })?;
+        store.set(profile, SecretKind::OAuthRefreshToken, refresh)?;
+        Ok(pair)
+    }
+}
+
 struct CachedAccessToken {
     token: SecretString,
     expires_at: Instant,
@@ -714,6 +837,51 @@ mod tests {
                 .unwrap()
                 .expose(),
             "rotated-rt"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_login_exchanges_verification_code_with_pkce() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=authorization_code"))
+            .and(body_string_contains("code=1234567"))
+            .and(body_string_contains("code_verifier="))
+            .and(body_string_contains(
+                "redirect_uri=https%3A%2F%2Foauth.yandex.ru%2Fverification_code",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya-at",
+                "refresh_token": "ya-rt",
+                "expires_in": 31536000
+            })))
+            .mount(&server)
+            .await;
+
+        let mut spec = OAuthProviderSpec::for_account(&StorageAccountConfig::for_provider(
+            ProviderKind::YandexDisk,
+        ))
+        .unwrap();
+        spec.token_url = format!("{}/token", server.uri());
+
+        let login = OAuthCodeLogin::start(spec, "ya-client".into(), None).unwrap();
+        let url = login.authorization_url().unwrap();
+        assert!(url.as_str().contains("verification_code"));
+        assert!(url.as_str().contains("code_challenge="));
+
+        let store = MemoryCredentialStore::default();
+        login
+            .exchange_and_store(" 1234567 ", &store, "ya")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get("ya", SecretKind::OAuthRefreshToken)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "ya-rt"
         );
     }
 }

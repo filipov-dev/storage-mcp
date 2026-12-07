@@ -15,24 +15,28 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
 mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.2" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-storage-api = { version = "0.1.0", path = "../storage-api" }
-storage-mcp-core = { version = "0.1.0", path = "../storage-mcp-core" }
+storage-api = { version = "0.2.0", path = "../storage-api" }
+storage-mcp-core = { version = "0.2.0", path = "../storage-mcp-core" }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "signal", "io-util", "io-std", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "process", "signal", "sync", "io-util", "io-std", "time"] }
+tokio-util = "0.7.20"
 toml = "1.2.0"
 toml_edit = "0.25.18"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 rmcp = { version = "3.12.1", default-features = false, features = ["client", "server"] }
+sha2 = "0.10.9"
 
 [lints]
 workspace = true

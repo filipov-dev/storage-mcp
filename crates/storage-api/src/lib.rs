@@ -20,8 +20,8 @@ pub use credentials::{
 };
 pub use error::StorageError;
 pub use model::{
-    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, ListPage, NodeRef,
-    ReadContent, ShareLink, StorageInfo, join_path, normalize_path, path_ancestors, split_parent,
-    validate_entry_name,
+    AddressingMode, Capabilities, Entry, EntryKind, ExportFormat, FileHashes, FileVersion,
+    ListPage, NodeRef, ReadContent, ShareLink, StorageInfo, StreamHashResult, TrashEntry,
+    TrashPage, join_path, normalize_path, path_ancestors, split_parent, validate_entry_name,
 };
 pub use provider::StorageProvider;

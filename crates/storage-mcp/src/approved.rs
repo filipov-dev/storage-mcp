@@ -168,9 +168,12 @@ pub fn save_connection_with(
     )
 }
 
-/// Delete approved policy and connection entries for `profile`.
+/// Delete approved policy, connection and `allow_path` access entries for `profile`.
 pub fn forget(profile: &str) -> anyhow::Result<()> {
     storage_api::validate_profile_name(profile)?;
+    if let Some(store) = mcp_kit::approval::platform_store(BIN) {
+        let _ = store.remove(profile);
+    }
     for kind in [POLICY_KIND, CONNECTION_KIND] {
         if let Ok(store) = platform_policy_store(BIN, kind) {
             store.remove(profile).map_err(|err| anyhow!(err))?;
@@ -223,6 +226,7 @@ mod tests {
                 display_path: None,
                 grant: NodeGrant::new(AccessLevel::Read, false),
             }],
+            deny_patterns: Vec::new(),
         };
 
         // Widening denied
@@ -241,6 +245,7 @@ mod tests {
                 display_path: None,
                 grant: NodeGrant::new(AccessLevel::List, false),
             }],
+            deny_patterns: Vec::new(),
         };
         assert_eq!(
             save_policy_with(&store, Some(&deny), "work", &p2).unwrap(),

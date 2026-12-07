@@ -35,6 +35,9 @@ enum Command {
     Connect(cli::connect::ConnectArgs),
     /// Set up profiles, credentials, tree access rules and audit journal in an interactive TUI.
     Ui(cli::ui::UiArgs),
+    /// Internal worker process for `jq` response filtering.
+    #[command(hide = true, name = "jq-worker")]
+    JqWorker,
 }
 
 #[tokio::main]
@@ -48,6 +51,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         Command::Call(args) => cli::call::run(args).await,
         Command::Connect(args) => cli::connect::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Ui(args) => cli::ui::run(args).await.map(|()| ExitCode::SUCCESS),
+        Command::JqWorker => cli::jq_worker::run().map(|()| ExitCode::SUCCESS),
     }
 }
 

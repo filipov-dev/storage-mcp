@@ -1,13 +1,15 @@
 //! Interactive cloud tree state for the `2 Access` tab of `storage-mcp ui`.
 //!
 //! Pure state machine decoupled from terminal I/O so tree navigation, lazy folder expansion,
-//! rule inheritance, overrides (`none`..`delete` + `share`), and policy diffs are thoroughly
-//! unit-tested.
+//! incremental filtering, rule inheritance, deny masks, overrides (`none`..`delete` + `share`),
+//! and policy diffs are thoroughly unit-tested.
 
 use std::collections::{BTreeMap, HashSet};
 
 use storage_api::{AddressingMode, Entry, EntryKind, NodeRef, StorageProvider};
-use storage_mcp_core::policy::{AccessLevel, NodeGrant, NodeKey, NodeRule, Policy, PolicyMode};
+use storage_mcp_core::policy::{
+    AccessLevel, NodeGrant, NodeKey, NodeRule, Policy, PolicyMode, policy_diff,
+};
 
 /// One materialized node in the TUI tree.
 #[derive(Debug, Clone)]
@@ -44,6 +46,8 @@ pub struct VisibleRow {
     pub expanded: bool,
     pub explicit_grant: Option<NodeGrant>,
     pub effective_grant: NodeGrant,
+    /// True when the node matches a configured `deny_patterns` glob mask.
+    pub denied_by_mask: bool,
 }
 
 /// Interactive tree browser + pending policy editor.
@@ -54,6 +58,10 @@ pub struct TreeAccessState {
     pub policy: Policy,
     pub saved_policy: Policy,
     pub selected: usize,
+    /// Case-insensitive incremental filter across loaded tree nodes.
+    pub filter: String,
+    /// Whether the rules & deny-masks summary overlay is currently active.
+    pub show_rules_only: bool,
 }
 
 impl TreeAccessState {
@@ -89,6 +97,8 @@ impl TreeAccessState {
             saved_policy: policy.clone(),
             policy,
             selected: 0,
+            filter: String::new(),
+            show_rules_only: false,
         }
     }
 
@@ -100,20 +110,110 @@ impl TreeAccessState {
         self.saved_policy = self.policy.clone();
     }
 
-    /// Flatten visible rows according to `expanded` flags and compute effective/explicit grants.
+    /// Update the incremental filter query and clamp selection to the resulting visible rows.
+    pub fn set_filter(&mut self, query: String) {
+        self.filter = query;
+        let max = self.visible_rows().len().saturating_sub(1);
+        self.selected = self.selected.min(max);
+    }
+
+    /// Clear the incremental filter query and clamp selection to the resulting visible rows.
+    pub fn clear_filter(&mut self) {
+        self.filter.clear();
+        let max = self.visible_rows().len().saturating_sub(1);
+        self.selected = self.selected.min(max);
+    }
+
+    /// Locate `key` in the loaded tree, expand its ancestors (clearing any hiding filter if
+    /// needed), and move `self.selected` to its visible row. Returns `false` if not loaded.
+    pub fn select_key(&mut self, key: &NodeKey) -> bool {
+        let mut target_path = Vec::new();
+        if !find_key_path(&self.root, key, &mut target_path) {
+            return false;
+        }
+
+        // Expand root and every ancestor along `target_path`.
+        self.root.expanded = true;
+        let mut cur = &mut self.root;
+        if let Some((&_, ancestors)) = target_path.split_last() {
+            for &idx in ancestors {
+                if let Some(child) = cur.children.get_mut(idx) {
+                    child.expanded = true;
+                    cur = child;
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(pos) = self.visible_rows().iter().position(|r| &r.key == key) {
+            self.selected = pos;
+            return true;
+        }
+
+        // Active filter hid the target; clear it and re-locate.
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            if let Some(pos) = self.visible_rows().iter().position(|r| &r.key == key) {
+                self.selected = pos;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Validate and add a deny-mask pattern to the pending policy.
+    pub fn add_deny_pattern(&mut self, pattern: String) -> Result<(), String> {
+        self.policy.add_deny_pattern(pattern)
+    }
+
+    /// Remove an exact deny-mask pattern from the pending policy.
+    pub fn remove_deny_pattern(&mut self, pattern: &str) -> bool {
+        self.policy.remove_deny_pattern(pattern)
+    }
+
+    /// Human-readable diff lines between the last saved policy and the pending policy.
+    pub fn diff_from_saved(&self) -> Vec<String> {
+        policy_diff(&self.saved_policy, &self.policy)
+    }
+
+    /// Human-readable diff lines between the current pending policy and `candidate`.
+    pub fn diff_with(&self, candidate: &Policy) -> Vec<String> {
+        policy_diff(&self.policy, candidate)
+    }
+
+    /// Flatten visible rows according to `expanded` flags and active `filter`, computing
+    /// explicit grants, effective grants, and deny-mask overrides.
     pub fn visible_rows(&self) -> Vec<VisibleRow> {
+        let query = self.filter.trim().to_lowercase();
         let mut rows = Vec::new();
         let mut path = Vec::new();
-        self.collect_rows(&self.root, &mut path, &mut rows);
+        self.collect_rows(&self.root, &query, &mut path, &mut rows);
         rows
     }
 
-    fn collect_rows(&self, node: &TreeNode, path: &mut Vec<usize>, out: &mut Vec<VisibleRow>) {
+    fn collect_rows(
+        &self,
+        node: &TreeNode,
+        query: &str,
+        path: &mut Vec<usize>,
+        out: &mut Vec<VisibleRow>,
+    ) {
+        if !query.is_empty() && !subtree_matches_query(node, query) {
+            return;
+        }
+
         let explicit_grant = self.find_explicit_grant(&node.key);
         let id_refs: Vec<&str> = node.id_chain.iter().map(String::as_str).collect();
-        let effective_grant = self
+        let denied_by_mask = self
             .policy
-            .effective_for_ancestry(Some(&node.display_path), &id_refs);
+            .is_denied_by_pattern(&node.name, Some(&node.display_path));
+        let effective_grant = if denied_by_mask {
+            NodeGrant::NONE
+        } else {
+            self.policy
+                .effective_for_entry_ancestry(&node.name, Some(&node.display_path), &id_refs)
+        };
 
         out.push(VisibleRow {
             index_path: path.clone(),
@@ -126,12 +226,19 @@ impl TreeAccessState {
             expanded: node.expanded,
             explicit_grant,
             effective_grant,
+            denied_by_mask,
         });
 
-        if node.kind == EntryKind::Folder && node.expanded {
+        let should_descend = if query.is_empty() {
+            node.kind == EntryKind::Folder && node.expanded
+        } else {
+            node.kind == EntryKind::Folder && !node.children.is_empty()
+        };
+
+        if should_descend {
             for (idx, child) in node.children.iter().enumerate() {
                 path.push(idx);
-                self.collect_rows(child, path, out);
+                self.collect_rows(child, query, path, out);
                 path.pop();
             }
         }
@@ -194,7 +301,8 @@ impl TreeAccessState {
         }
     }
 
-    /// Populate children of `index_path` from fetched cloud entries.
+    /// Populate children of `index_path` from fetched cloud entries, preserving any already
+    /// loaded child subtrees and expansion flags across refreshes.
     pub fn set_children(&mut self, index_path: &[usize], entries: Vec<Entry>) {
         let addressing = self.addressing;
         let Some(parent) = self.node_at_mut(index_path) else {
@@ -210,7 +318,7 @@ impl TreeAccessState {
             if old.expanded {
                 prev_expanded.insert(old.key.clone());
             }
-            if old.loaded {
+            if old.loaded || !old.children.is_empty() {
                 prev_children.insert(old.key.clone(), old);
             }
         }
@@ -245,8 +353,11 @@ impl TreeAccessState {
                 ),
             };
             if let Some(mut existing) = prev_children.remove(&key) {
+                existing.node_ref = node_ref;
                 existing.name = entry.name;
                 existing.display_path = child_path;
+                existing.id_chain = id_chain;
+                existing.kind = entry.kind;
                 existing.size = entry.size;
                 existing.depth = child_depth;
                 existing.expanded = prev_expanded.contains(&key);
@@ -395,6 +506,32 @@ impl TreeAccessState {
     }
 }
 
+fn node_matches_query(node: &TreeNode, query: &str) -> bool {
+    node.name.to_lowercase().contains(query) || node.display_path.to_lowercase().contains(query)
+}
+
+fn subtree_matches_query(node: &TreeNode, query: &str) -> bool {
+    node_matches_query(node, query)
+        || node
+            .children
+            .iter()
+            .any(|child| subtree_matches_query(child, query))
+}
+
+fn find_key_path(node: &TreeNode, target: &NodeKey, path: &mut Vec<usize>) -> bool {
+    if &node.key == target {
+        return true;
+    }
+    for (idx, child) in node.children.iter().enumerate() {
+        path.push(idx);
+        if find_key_path(child, target, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
 fn cycle_level(level: AccessLevel) -> AccessLevel {
     match level {
         AccessLevel::None => AccessLevel::List,
@@ -463,5 +600,163 @@ mod tests {
         let rows = state.visible_rows();
         assert_eq!(rows[2].effective_grant.level, AccessLevel::Read);
         assert!(rows[2].explicit_grant.is_none());
+    }
+
+    #[tokio::test]
+    async fn incremental_filter_keeps_ancestors_and_clears_cleanly() {
+        let provider = MockStorageProvider::new(ProviderKind::YandexDisk);
+        provider.add_folder("/Work");
+        provider.add_file("/Work/QuarterlyReport.md", b"# Q2", "text/markdown");
+        provider.add_folder("/Photos");
+        provider.add_file("/Photos/beach.jpg", b"jpg", "image/jpeg");
+
+        let mut state = TreeAccessState::new(AddressingMode::PathBased, Policy::default());
+        state.expand_selected(&provider, false).await.unwrap();
+        // Expand /Photos and /Work
+        state.move_down(); // /Photos
+        state.expand_selected(&provider, false).await.unwrap();
+        state.move_down(); // /Photos/beach.jpg
+        state.move_down(); // /Work
+        state.expand_selected(&provider, false).await.unwrap();
+
+        assert_eq!(state.visible_rows().len(), 5);
+        state.selected = 4;
+
+        // Case-insensitive match on file name keeps `/` -> `/Work` -> `/Work/QuarterlyReport.md`
+        state.set_filter("report".into());
+        let filtered = state.visible_rows();
+        let paths: Vec<&str> = filtered.iter().map(|r| r.display_path.as_str()).collect();
+        assert_eq!(paths, vec!["/", "/Work", "/Work/QuarterlyReport.md"]);
+        // Selected index was clamped to filtered bounds
+        assert_eq!(state.selected, 2);
+
+        // Clearing restores full expanded tree
+        state.clear_filter();
+        assert_eq!(state.visible_rows().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn denied_by_mask_overrides_effective_grant_to_none() {
+        let provider = MockStorageProvider::new(ProviderKind::YandexDisk);
+        provider.add_folder("/Vault");
+        provider.add_file(
+            "/Vault/passwords.kdbx",
+            b"secret",
+            "application/octet-stream",
+        );
+        provider.add_file("/Vault/notes.txt", b"hello", "text/plain");
+
+        let mut policy = Policy::tree(vec![NodeRule::path(
+            "/Vault",
+            NodeGrant::new(AccessLevel::Read, true),
+        )]);
+        policy.add_deny_pattern("*.kdbx").unwrap();
+
+        let mut state = TreeAccessState::new(AddressingMode::PathBased, policy);
+        state.expand_selected(&provider, false).await.unwrap();
+        state.move_down(); // /Vault
+        state.expand_selected(&provider, false).await.unwrap();
+
+        let rows = state.visible_rows();
+        let notes = rows
+            .iter()
+            .find(|r| r.display_path == "/Vault/notes.txt")
+            .unwrap();
+        assert!(!notes.denied_by_mask);
+        assert_eq!(
+            notes.effective_grant,
+            NodeGrant::new(AccessLevel::Read, true)
+        );
+
+        let kdbx = rows
+            .iter()
+            .find(|r| r.display_path == "/Vault/passwords.kdbx")
+            .unwrap();
+        assert!(kdbx.denied_by_mask);
+        assert_eq!(kdbx.effective_grant, NodeGrant::NONE);
+    }
+
+    #[tokio::test]
+    async fn select_key_expands_collapsed_ancestors_and_clears_hiding_filter() {
+        let provider = MockStorageProvider::new(ProviderKind::YandexDisk);
+        provider.add_folder("/Work");
+        provider.add_file("/Work/spec.md", b"spec", "text/markdown");
+        provider.add_folder("/Archive");
+
+        let mut state = TreeAccessState::new(AddressingMode::PathBased, Policy::default());
+        state.expand_selected(&provider, false).await.unwrap();
+        // Expand /Work then collapse it
+        state.selected = 2; // /Work (after / and /Archive)
+        state.expand_selected(&provider, false).await.unwrap();
+        state.collapse_or_parent(); // collapses /Work
+
+        // Set a filter that hides /Work/spec.md
+        state.set_filter("archive".into());
+        assert_eq!(state.visible_rows().len(), 2); // `/` and `/Archive`
+
+        // Jump directly to `/Work/spec.md`
+        let found = state.select_key(&NodeKey::Path("/Work/spec.md".into()));
+        assert!(found);
+        assert!(state.filter.is_empty());
+        let rows = state.visible_rows();
+        assert_eq!(rows[state.selected].display_path, "/Work/spec.md");
+
+        // Unloaded node returns false
+        assert!(!state.select_key(&NodeKey::Path("/NonExistent".into())));
+    }
+
+    #[test]
+    fn diff_from_saved_and_diff_with_report_rules_and_deny_patterns() {
+        let initial = Policy::tree(vec![NodeRule::path(
+            "/Work",
+            NodeGrant::new(AccessLevel::List, false),
+        )]);
+        let mut state = TreeAccessState::new(AddressingMode::PathBased, initial);
+        assert!(state.diff_from_saved().is_empty());
+
+        state.policy.rules[0].grant = NodeGrant::new(AccessLevel::Read, false);
+        state.add_deny_pattern("*.kdbx".into()).unwrap();
+        state.add_deny_pattern(".env".into()).unwrap();
+
+        let diff = state.diff_from_saved();
+        assert!(
+            diff.iter()
+                .any(|l| l.contains("~ rule /Work: list -> read"))
+        );
+        assert!(diff.iter().any(|l| l == "+ deny_pattern *.kdbx"));
+        assert!(diff.iter().any(|l| l == "+ deny_pattern .env"));
+
+        assert!(state.remove_deny_pattern(".env"));
+        let diff_after = state.diff_from_saved();
+        assert!(!diff_after.iter().any(|l| l.contains(".env")));
+
+        let candidate = Policy::all_disk(AccessLevel::Read, false);
+        let cand_diff = state.diff_with(&candidate);
+        assert!(
+            cand_diff
+                .iter()
+                .any(|l| l.contains("mode: tree -> all_disk(read)"))
+        );
+        assert!(cand_diff.iter().any(|l| l == "- deny_pattern *.kdbx"));
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_loaded_child_subtrees() {
+        let provider = MockStorageProvider::new(ProviderKind::YandexDisk);
+        provider.add_folder("/Work");
+        provider.add_file("/Work/doc.txt", b"hi", "text/plain");
+
+        let mut state = TreeAccessState::new(AddressingMode::PathBased, Policy::default());
+        state.expand_selected(&provider, false).await.unwrap();
+        state.move_down(); // /Work
+        state.expand_selected(&provider, false).await.unwrap();
+        assert_eq!(state.visible_rows().len(), 3);
+
+        // Force-reload root `/` -> `/Work` stays loaded & expanded with `/Work/doc.txt` cached
+        state.selected = 0;
+        state.expand_selected(&provider, true).await.unwrap();
+        let rows = state.visible_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].display_path, "/Work/doc.txt");
     }
 }

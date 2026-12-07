@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use storage_api::config::{ProviderKind, StorageAccountConfig};
 use storage_api::credentials::{MemoryCredentialStore, SecretKind};
 use storage_api::error::StorageError;
 use storage_api::model::{AddressingMode, EntryKind, NodeRef};
+use storage_api::oauth::{OAuthProviderSpec, OAuthTokenManager};
 use storage_api::provider::StorageProvider;
 use storage_api::providers::onedrive::{OneDriveProvider, SIMPLE_UPLOAD_MAX_BYTES};
 use wiremock::matchers::{body_json, header, header_exists, method, path, query_param};
@@ -655,4 +657,314 @@ fn from_account_validates_config() {
     ));
     let provider = OneDriveProvider::from_account("od", &cfg, store).unwrap();
     assert_eq!(provider.kind(), ProviderKind::OneDrivePersonal);
+}
+
+#[test]
+fn from_account_supports_custom_entra_tenants_and_rejects_invalid_tenant() {
+    let store = Arc::new(MemoryCredentialStore::default().with_secret(
+        "m365",
+        SecretKind::OAuthRefreshToken,
+        "rt-entra",
+    ));
+
+    // Default (None) -> consumers
+    let mut cfg = StorageAccountConfig::for_provider(ProviderKind::OneDrivePersonal);
+    cfg.oauth_client_id = Some("00000000-0000-0000-0000-000000000002".into());
+    let default_spec = OAuthProviderSpec::for_account(&cfg).unwrap();
+    assert_eq!(
+        default_spec.authorize_url,
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
+    );
+    assert_eq!(
+        default_spec.token_url,
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    );
+
+    // Multi-tenant Entra ID ("organizations")
+    cfg.onedrive_tenant = Some("organizations".into());
+    let org_spec = OAuthProviderSpec::for_account(&cfg).unwrap();
+    assert_eq!(
+        org_spec.authorize_url,
+        "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"
+    );
+    assert_eq!(
+        org_spec.token_url,
+        "https://login.microsoftonline.com/organizations/oauth2/v2.0/token"
+    );
+    assert!(OAuthTokenManager::from_account("m365", &cfg, store.clone()).is_ok());
+    let org_provider = OneDriveProvider::from_account("m365", &cfg, store.clone()).unwrap();
+    assert_eq!(org_provider.kind(), ProviderKind::OneDrivePersonal);
+
+    // Specific Entra tenant GUID
+    let tenant_guid = "11111111-2222-3333-4444-555555555555";
+    cfg.onedrive_tenant = Some(tenant_guid.into());
+    let guid_spec = OAuthProviderSpec::for_account(&cfg).unwrap();
+    assert_eq!(
+        guid_spec.authorize_url,
+        format!("https://login.microsoftonline.com/{tenant_guid}/oauth2/v2.0/authorize")
+    );
+    assert_eq!(
+        guid_spec.token_url,
+        format!("https://login.microsoftonline.com/{tenant_guid}/oauth2/v2.0/token")
+    );
+    assert!(OAuthTokenManager::from_account("m365", &cfg, store.clone()).is_ok());
+    let guid_provider = OneDriveProvider::from_account("m365", &cfg, store.clone()).unwrap();
+    assert_eq!(guid_provider.kind(), ProviderKind::OneDrivePersonal);
+
+    // Malicious / invalid tenant rejected
+    cfg.onedrive_tenant = Some("evil/tenant?x=1".into());
+    assert!(matches!(
+        OAuthTokenManager::from_account("m365", &cfg, store.clone()),
+        Err(StorageError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        OneDriveProvider::from_account("m365", &cfg, store),
+        Err(StorageError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn stream_sha256_follows_redirect_without_authorization_and_enforces_limit() {
+    let api_server = MockServer::start().await;
+    let cdn_server = MockServer::start().await;
+
+    let payload = b"hello onedrive streaming sha256 payload";
+    let expected_hex = hex::encode(Sha256::digest(payload));
+    let preauth_url = format!("{}/cdn/blob?sig=preauth", cdn_server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f-hash/content"))
+        .and(header("authorization", "Bearer graph-secret-tok"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", preauth_url.as_str()))
+        .mount(&api_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/cdn/blob"))
+        .respond_with(move |req: &Request| {
+            if req.headers.contains_key("authorization") {
+                return ResponseTemplate::new(400)
+                    .set_body_string("Authorization header leaked on redirect");
+            }
+            ResponseTemplate::new(200).set_body_bytes(payload.to_vec())
+        })
+        .mount(&cdn_server)
+        .await;
+
+    let provider = OneDriveProvider::new_for_test(&api_server.uri(), "graph-secret-tok").unwrap();
+    let res = provider
+        .stream_sha256(&NodeRef::Id("f-hash".into()), 1024)
+        .await
+        .unwrap();
+    assert_eq!(res.sha256, expected_hex);
+    assert_eq!(res.bytes, payload.len() as u64);
+
+    let err = provider
+        .stream_sha256(&NodeRef::Id("f-hash".into()), 8)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StorageError::TooLarge { limit: 8, .. }));
+}
+
+#[tokio::test]
+async fn search_uses_graph_endpoint_sanitizes_quotes_and_supports_root_and_subfolder() {
+    let server = MockServer::start().await;
+
+    // Root search with single quote and space: `O'Brien 2026` -> `O''Brien 2026` -> `O%27%27Brien%202026`
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/search(q='O%27%27Brien%202026')"))
+        .and(query_param("$top", "10"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "hit-1",
+                    "name": "O'Brien 2026 Report.pdf",
+                    "size": 1024,
+                    "file": {
+                        "mimeType": "application/pdf",
+                        "hashes": { "sha256Hash": "ABCD" }
+                    },
+                    "parentReference": { "id": "p-1", "path": "/drive/root:/Finance" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Subfolder search by ID
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/dir-42/search(q='budget')"))
+        .and(query_param("$top", "5"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "hit-2",
+                    "name": "budget.xlsx",
+                    "size": 512,
+                    "file": { "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+                    "parentReference": { "id": "dir-42", "path": "/drive/root:/Work" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Subfolder search by Path
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root:/Work:/search(q='budget')"))
+        .and(query_param("$top", "5"))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "hit-3",
+                    "name": "budget-q1.xlsx",
+                    "size": 256,
+                    "file": { "mimeType": "application/octet-stream" },
+                    "parentReference": { "id": "dir-42", "path": "/drive/root:/Work" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = OneDriveProvider::new_for_test(&server.uri(), "tok").unwrap();
+
+    // Search from `/`
+    let root_hits = provider
+        .search(&NodeRef::root_path(), "O'Brien 2026", 10, 3)
+        .await
+        .unwrap();
+    assert_eq!(root_hits.len(), 1);
+    assert_eq!(root_hits[0].id.as_deref(), Some("hit-1"));
+    assert_eq!(root_hits[0].name, "O'Brien 2026 Report.pdf");
+    assert_eq!(
+        root_hits[0].path.as_deref(),
+        Some("/Finance/O'Brien 2026 Report.pdf")
+    );
+    assert_eq!(root_hits[0].hashes.sha256.as_deref(), Some("ABCD"));
+
+    // Search from `Id("root")`
+    let root_id_hits = provider
+        .search(&NodeRef::Id("root".into()), "O'Brien 2026", 10, 3)
+        .await
+        .unwrap();
+    assert_eq!(root_id_hits.len(), 1);
+
+    // Search from subfolder ID
+    let sub_hits = provider
+        .search(&NodeRef::Id("dir-42".into()), "budget", 5, 2)
+        .await
+        .unwrap();
+    assert_eq!(sub_hits.len(), 1);
+    assert_eq!(sub_hits[0].name, "budget.xlsx");
+
+    // Search from subfolder Path
+    let path_hits = provider
+        .search(&NodeRef::Path("/Work".into()), "budget", 5, 2)
+        .await
+        .unwrap();
+    assert_eq!(path_hits.len(), 1);
+    assert_eq!(path_hits[0].name, "budget-q1.xlsx");
+
+    // Empty query rejected
+    assert!(matches!(
+        provider.search(&NodeRef::root_path(), "   ", 10, 2).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn list_versions_and_read_version_follow_redirect_without_authorization() {
+    let api_server = MockServer::start().await;
+    let cdn_server = MockServer::start().await;
+
+    let preauth_url = format!("{}/cdn/version-2?token=temp", cdn_server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f-ver/versions"))
+        .and(query_param("$top", "10"))
+        .and(header("authorization", "Bearer secret-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "3.0",
+                    "lastModifiedDateTime": "2026-03-01T12:00:00Z",
+                    "size": 2048
+                },
+                {
+                    "id": "2.0",
+                    "lastModifiedDateTime": "2026-02-01T12:00:00Z",
+                    "size": 1024
+                }
+            ]
+        })))
+        .mount(&api_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/f-ver/versions/2.0/content"))
+        .and(header("authorization", "Bearer secret-tok"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", preauth_url.as_str()))
+        .mount(&api_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/cdn/version-2"))
+        .respond_with(|req: &Request| {
+            if req.headers.contains_key("authorization") {
+                return ResponseTemplate::new(400)
+                    .set_body_string("Authorization leaked to version download URL");
+            }
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/plain")
+                .set_body_bytes(b"historical version 2.0 body".to_vec())
+        })
+        .mount(&cdn_server)
+        .await;
+
+    let provider = OneDriveProvider::new_for_test(&api_server.uri(), "secret-tok").unwrap();
+
+    let versions = provider
+        .list_versions(&NodeRef::Id("f-ver".into()), 10)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].version_id, "3.0");
+    assert_eq!(
+        versions[0].modified_at.as_deref(),
+        Some("2026-03-01T12:00:00Z")
+    );
+    assert_eq!(versions[0].size, Some(2048));
+    assert!(versions[0].is_latest);
+
+    assert_eq!(versions[1].version_id, "2.0");
+    assert_eq!(
+        versions[1].modified_at.as_deref(),
+        Some("2026-02-01T12:00:00Z")
+    );
+    assert_eq!(versions[1].size, Some(1024));
+    assert!(!versions[1].is_latest);
+
+    let content = provider
+        .read_version(&NodeRef::Id("f-ver".into()), "2.0", 1024)
+        .await
+        .unwrap();
+    assert_eq!(content.bytes, b"historical version 2.0 body");
+    assert_eq!(content.mime_type.as_deref(), Some("text/plain"));
+
+    let too_large = provider
+        .read_version(&NodeRef::Id("f-ver".into()), "2.0", 5)
+        .await
+        .unwrap_err();
+    assert!(matches!(too_large, StorageError::TooLarge { limit: 5, .. }));
+
+    assert!(matches!(
+        provider
+            .read_version(&NodeRef::Id("f-ver".into()), "../evil", 1024)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
 }
