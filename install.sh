@@ -23,6 +23,10 @@ BIN_NAME="storage-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.2.0 storage-mcp-v0.2.0-macos-universal.tar.gz d647a334713e0ed7482a928e2f6f6fef69c0c66f350b334ed5820cb8ec97f8e5 https://github.com/filipov-dev/storage-mcp/releases/download/v0.2.0/storage-mcp-v0.2.0-macos-universal.tar.gz
+v0.2.0 storage-mcp-v0.2.0-linux-x86_64.tar.gz 059e8d1c64eddb6a4a24afb1b0310506f1bb90b2d29c238f057f962c39748915 https://github.com/filipov-dev/storage-mcp/releases/download/v0.2.0/storage-mcp-v0.2.0-linux-x86_64.tar.gz
+v0.2.0 storage-mcp-v0.2.0-linux-aarch64.tar.gz f0340992839f89971a8ebaff353151d784afdc8fa9cb808155397a5c478b5577 https://github.com/filipov-dev/storage-mcp/releases/download/v0.2.0/storage-mcp-v0.2.0-linux-aarch64.tar.gz
+v0.2.0 SHA256SUMS - https://github.com/filipov-dev/storage-mcp/releases/download/v0.2.0/SHA256SUMS
 v0.1.0 storage-mcp-v0.1.0-macos-universal.tar.gz b29379318d67472f1e4a02bc9cc9d380b4c2a2254d2c864b72632ead1f1428f3 https://github.com/filipov-dev/storage-mcp/releases/download/v0.1.0/storage-mcp-v0.1.0-macos-universal.tar.gz
 v0.1.0 storage-mcp-v0.1.0-linux-x86_64.tar.gz a03820a1587c8f4a42e1f1bfeefe53c592d5550868a52d4a19d3ccb6289df7d9 https://github.com/filipov-dev/storage-mcp/releases/download/v0.1.0/storage-mcp-v0.1.0-linux-x86_64.tar.gz
 v0.1.0 storage-mcp-v0.1.0-linux-aarch64.tar.gz 6973510c25dec9b8d65c79e91dd0fd8c4c5319253362edc4405af60c3c7e6418 https://github.com/filipov-dev/storage-mcp/releases/download/v0.1.0/storage-mcp-v0.1.0-linux-aarch64.tar.gz
